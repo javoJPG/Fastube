@@ -22,6 +22,7 @@ Aplicación de escritorio para Windows 11, *local-first* y de uso personal. Sin 
 | :--- | :--- | :--- |
 | RAM de `fastube.exe` en reposo | `< 80 MB` (medido: unos 9 MB) | Administrador de tareas, compilación *release*. No incluye `mpv` ni Node, que son otros procesos |
 | RAM de Node al consultar | Unos 85–95 MB durante 1–1,5 s (medido); 0 en reposo | El proceso se cierra al responder |
+| RAM de `yt-dlp` en espera | Unos 40 MB (medido) | Hay uno desde que se muestran vídeos hasta cerrar Fastube |
 | RAM tras cargar 100 resultados | `< 150 MB` (medido: 46 MB) | Igual, después de recorrer toda la lista |
 | Fluidez | Sin tirones al desplazarse; la UI nunca espera a la red ni al disco | Prueba manual con 100 tarjetas |
 | CPU en reposo | Cercana a 0 % | Administrador de tareas |
@@ -210,6 +211,7 @@ Fastube/
     │   ├── tools.rs         # Localiza Node, mpv y yt-dlp
     │   ├── youtube.rs       # Lanza Node y traduce sus respuestas
     │   ├── thumbnails.rs    # Descarga, reducción y caché
+    │   ├── resolver.rs      # Direcciones de los vídeos con yt-dlp ya arrancado
     │   └── player.rs        # Lanzar mpv y controlarlo por IPC
     ├── storage/
     │   ├── mod.rs
@@ -247,6 +249,9 @@ Los archivos se crean en la fase que los necesita, no todos al principio.
 * Una sola instancia de `mpv`, abierta con `--idle=yes`. Elegir otro vídeo se lo envía con `loadfile`; al acabar el último de la cola se cierra.
 * `mpv` numera cada `loadfile`. Con ese número se ignoran los avisos atrasados del vídeo anterior.
 * La cola la lleva Fastube, no `mpv`. Dura hasta cerrar Fastube, y si un vídeo falla se para para no gastarla entera.
+* Vía rápida (`resolver.rs`): `yt-dlp.exe` tarda unos 4 s solo en arrancar, así que Fastube tiene uno abierto que espera la dirección por su entrada estándar. Se abre al haber vídeos a la vista y ocupa unos 40 MB. Mientras se ve un vídeo se consulta ya el siguiente de la cola.
+* La vía rápida usa el cliente `visionos` de `yt-dlp`, que evita los acertijos de JavaScript y la espera de 4 s. YouTube limita al azar parte de sus direcciones (6 de 24 en la prueba): solo dejan bajar el principio. Por eso se pide antes el último byte de cada archivo y, si se rechaza, se consulta de nuevo, hasta 3 veces.
+* Vía lenta: `mpv` llama a `yt-dlp` por su cuenta, como en la fase 1. Se usa con los directos y siempre que la rápida falla, aunque sea a mitad del vídeo.
 * Al cerrar Fastube se cierra `mpv`.
 * El inicio se detecta con el aviso `playback-restart`, y el motivo de un fallo llega por el mismo canal con `request_log_messages`.
 * Argumentos base: `--hwdec=auto-safe`, `--force-window=immediate`, `--ytdl-raw-options=js-runtimes=node`.
@@ -324,7 +329,9 @@ Cada fase termina con la aplicación funcionando. No se empieza la siguiente sin
 
 **Hecho cuando:** la barra refleja el estado real de `mpv` y cerrarlo a mano no deja la aplicación colgada.
 
-**Comprobado el 2026-12-29:** ambas cosas, con vídeos reales. `mpv` abre su canal en unos 0,3 s y sigue siendo el mismo proceso al cambiar de vídeo. Cada vídeo tarda aún 12–13 s en empezar.
+**Comprobado el 2026-12-29:** ambas cosas, con vídeos reales. `mpv` abre su canal en unos 0,3 s y sigue siendo el mismo proceso al cambiar de vídeo.
+
+**Arranque de los vídeos, 2026-12-29:** de 12–13 s a unos 3–5 s, y menos de 0,5 s si es el siguiente de la cola. Cerca de uno de cada cuatro necesita repetir la consulta y tarda unos 3 s más por intento.
 
 ### Fase 6: Cierre
 - [ ] Ajustes (rutas y calidad), icono, manifiesto y compilación *release* sin consola.

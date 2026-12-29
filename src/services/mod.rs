@@ -1,4 +1,5 @@
 pub mod player;
+pub mod resolver;
 pub mod thumbnails;
 pub mod tools;
 pub mod youtube;

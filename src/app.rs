@@ -16,6 +16,7 @@ use lru::LruCache;
 use crate::error::Error;
 use crate::models::{Channel, ChannelId, Saved, Subscription, Video, VideoId, time_ago};
 use crate::services::player::{Command, Load, Quality};
+use crate::services::resolver::Resolver;
 use crate::services::youtube::Page;
 use crate::services::{player, thumbnails, youtube};
 use crate::storage::{self, Collection, Entry};
@@ -91,6 +92,7 @@ struct State {
     suggest_task: Option<task::Handle>,
     thumbnails: Thumbnails,
     scroll: Scroll,
+    resolver: Resolver,
     /// `mpv` abierto; al quitarlo de aquí se cierra.
     player: Option<Player>,
     /// Número del último `mpv`, para ignorar los avisos de los anteriores.
@@ -385,7 +387,7 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
                     Err(error) => Results::Failed(error),
                 };
             }
-            Task::none()
+            prepare_player(state)
         }
         Message::LoadMore(source) => load_more(state, source),
         Message::MoreDone(source, request, result) => {
@@ -431,7 +433,7 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
             let subscriptions = state.subscriptions.items();
             state.news.receive(results, subscriptions, storage::now());
             // Puede haber suscripciones nuevas desde que se preguntó.
-            ask_news(state)
+            Task::batch([ask_news(state), prepare_player(state)])
         }
         Message::Scrolled(offset, visible) => {
             if offset == state.scroll.offset {
@@ -499,12 +501,12 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
             state.quality = quality;
             // Hay que volver a abrir el vídeo; sigue por donde iba.
             let Some(playback) = &state.playback else {
-                return Task::none();
+                return prepare_player(state);
             };
             let start = match &playback.state {
                 PlaybackState::Playing(status) => status.position,
                 PlaybackState::Opening => playback.start,
-                PlaybackState::Failed(_) => return Task::none(),
+                PlaybackState::Failed(_) => return prepare_player(state),
             };
             let video = playback.video.clone();
             play(state, video, start)
@@ -515,7 +517,7 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
             if state.queue.len() == total {
                 state.queue.push_back(video);
             }
-            Task::none()
+            prepare_next(state)
         }
         Message::ClearQueue => {
             state.queue.clear();
@@ -564,15 +566,40 @@ fn play(state: &mut State, video: Video, start: u32) -> Task<Message> {
     let _ = commands.unbounded_send(load);
     state.player_id += 1;
     let id = state.player_id;
-    let (task, handle) = Task::run(player::open(receiver), move |event| {
-        Message::Player(id, event)
-    })
+    let (task, handle) = Task::run(
+        player::open(receiver, state.resolver.clone()),
+        move |event| Message::Player(id, event),
+    )
     .abortable();
     state.player = Some(Player {
         commands,
         _task: handle.abort_on_drop(),
     });
     task
+}
+
+/// Si hay vídeos a la vista, adelanta el arranque de `yt-dlp`.
+fn prepare_player(state: &State) -> Task<Message> {
+    if videos(state).is_empty() {
+        return Task::none();
+    }
+    Task::future(state.resolver.clone().warm(state.quality)).discard()
+}
+
+/// Consulta el siguiente de la cola mientras se ve el actual.
+fn prepare_next(state: &mut State) -> Task<Message> {
+    let quality = state.quality;
+    let resolver = state.resolver.clone();
+    match state.queue.front() {
+        Some(video) if video.duration_s.is_some() => {
+            let id = video.id.clone();
+            if state.playing().is_none() {
+                return Task::none();
+            }
+            Task::future(resolver.resolve(id, quality)).discard()
+        }
+        _ => Task::none(),
+    }
 }
 
 fn play_next(state: &mut State) -> Task<Message> {
@@ -598,7 +625,7 @@ fn player_event(state: &mut State, event: player::Event) -> Task<Message> {
             });
             let saved = Saved::new(&playback.video, storage::now());
             state.history.put(saved);
-            save(&state.history)
+            Task::batch([save(&state.history), prepare_next(state)])
         }
         player::Event::Status(load, status) if load == playback.load => {
             playback.state = PlaybackState::Playing(status);
@@ -642,7 +669,7 @@ fn show(state: &mut State, screen: Screen) -> Task<Message> {
         x: 0.0,
         y: state.scroll.offset,
     };
-    let scroll = operation::scroll_to(LIST, offset);
+    let scroll = Task::batch([operation::scroll_to(LIST, offset), prepare_player(state)]);
     match screen {
         Screen::Search => Task::batch([scroll, operation::focus(SEARCH_INPUT)]),
         Screen::News => Task::batch([scroll, refresh_news(state)]),
@@ -1644,9 +1671,34 @@ mod tests {
                 .collect()
         }
 
+        /// Como pulsar la «X»: `taskkill` avisa a veces a otra ventana del proceso.
+        fn close_window(process: &str) {
+            const SCRIPT: &str = r#"
+                Add-Type -Namespace W -Name U -MemberDefinition '
+                    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string name, string title);
+                    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr window, out uint process);
+                    [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr window, uint message, IntPtr w, IntPtr l);'
+                $window = [IntPtr]::Zero
+                do {
+                    $window = [W.U]::FindWindowEx([IntPtr]::Zero, $window, 'mpv', [NullString]::Value)
+                    if ($window -eq [IntPtr]::Zero) { exit 1 }
+                    $owner = 0
+                    [void][W.U]::GetWindowThreadProcessId($window, [ref]$owner)
+                } until ($owner -eq $env:MPV_PID)
+                [void][W.U]::PostMessage($window, 0x10, [IntPtr]::Zero, [IntPtr]::Zero)
+            "#;
+            let status = Command::new("powershell")
+                .args(["-NoProfile", "-Command", SCRIPT])
+                .env("MPV_PID", process)
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+            assert!(status.unwrap().success(), "no se encuentra la ventana");
+        }
+
         #[test]
         #[ignore = "usa la red y abre mpv"]
         fn busca_reproduce_cambia_de_video_y_cierra() {
+            let _turn = crate::services::player::ONE_MPV.blocking_lock();
             let data = std::env::temp_dir().join(format!("fastube-e2e-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&data);
             let mut app = App::start(application(Some(data.clone())));
@@ -1687,11 +1739,7 @@ mod tests {
             assert_eq!(first, players(), "sigue siendo el mismo mpv");
 
             // Cerrar `mpv` desde su ventana no deja nada colgado.
-            let close = Command::new("taskkill")
-                .args(["/PID", &first[0]])
-                .creation_flags(CREATE_NO_WINDOW)
-                .output();
-            assert!(close.unwrap().status.success());
+            close_window(&first[0]);
             let start = Instant::now();
             while app.run("expect \"Pausar\"") {
                 assert!(start.elapsed() < Duration::from_secs(8), "sigue la barra");

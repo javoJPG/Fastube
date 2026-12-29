@@ -3,11 +3,13 @@
 use std::fmt;
 use std::io;
 use std::process::Stdio;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use iced::futures::channel::mpsc::{Sender, UnboundedReceiver};
-use iced::futures::{SinkExt, Stream, StreamExt};
+use iced::futures::future::{BoxFuture, pending, ready};
+use iced::futures::{FutureExt, SinkExt, Stream, StreamExt};
 use iced::stream;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -17,9 +19,10 @@ use tokio::process::{Child, Command as Process};
 use tokio::time::{Instant, sleep, timeout};
 
 use super::CREATE_NO_WINDOW;
+use super::resolver::{Media, Resolver, Subtitle};
 use super::tools::Tools;
 use crate::error::{Error, Tool};
-use crate::models::Video;
+use crate::models::{Video, VideoId};
 
 /// Espera máxima hasta que `mpv` abre su canal; suele tardar unos 0,3 s.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -27,7 +30,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const EXIT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Altura máxima de la imagen.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Quality(u16);
 
 impl Quality {
@@ -40,7 +43,8 @@ impl Quality {
         Self(360),
     ];
 
-    fn format(self) -> String {
+    /// Para `yt-dlp`.
+    pub fn format(self) -> String {
         format!("bv*[height<={0}]+ba/b[height<={0}]", self.0)
     }
 }
@@ -61,6 +65,8 @@ impl fmt::Display for Quality {
 pub struct Load {
     /// Lo identifica en los [`Event`]; empieza en 1.
     number: u64,
+    /// Presente si se puede intentar la vía rápida.
+    video: Option<VideoId>,
     url: String,
     title: String,
     quality: Quality,
@@ -72,6 +78,8 @@ impl Load {
     pub fn new(number: u64, video: &Video, quality: Quality, start: u32) -> Self {
         Self {
             number,
+            // Los directos, sin duración, necesitan la vía lenta.
+            video: video.duration_s.map(|_| video.id.clone()),
             url: video.id.watch_url(),
             title: video.title.clone(),
             quality,
@@ -112,15 +120,16 @@ pub enum Event {
 }
 
 /// Abre `mpv` y obedece las órdenes. Al descartar el flujo se cierra `mpv`.
-pub fn open(commands: UnboundedReceiver<Command>) -> impl Stream<Item = Event> {
+pub fn open(commands: UnboundedReceiver<Command>, resolver: Resolver) -> impl Stream<Item = Event> {
     stream::channel(16, async move |mut events: Sender<Event>| {
-        let result = run(commands, &mut events).await;
+        let result = run(commands, &resolver, &mut events).await;
         let _ = events.send(Event::Closed(result)).await;
     })
 }
 
 async fn run(
     mut commands: UnboundedReceiver<Command>,
+    resolver: &Resolver,
     events: &mut Sender<Event>,
 ) -> Result<(), Error> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -146,24 +155,38 @@ async fn run(
     let (read, mut write) = tokio::io::split(connect(&pipe, &mut child).await?);
     let mut lines = BufReader::new(read).split(b'\n');
     let mut session = Session::default();
-    if write.write_all(&encode(&setup())).await.is_ok() {
-        loop {
-            tokio::select! {
-                line = lines.next_segment() => {
-                    // Al cerrarse `mpv`, Windows da un error en vez de un final.
-                    let Ok(Some(line)) = line else { break };
-                    if let Some(event) = session.hear(&line) {
-                        let _ = events.send(event).await;
-                    }
+    // Consulta de la vía rápida; cambiar de vídeo la sustituye.
+    let mut resolving: BoxFuture<'static, Option<Arc<Media>>> = pending().boxed();
+    let mut messages = setup();
+    while write.write_all(&encode(&messages)).await.is_ok() {
+        messages = tokio::select! {
+            line = lines.next_segment() => {
+                // Al cerrarse `mpv`, Windows da un error en vez de un final.
+                let Ok(Some(line)) = line else { break };
+                let (event, answer) = session.hear(&line);
+                if let Some(event) = event {
+                    let _ = events.send(event).await;
                 }
-                command = commands.next() => {
-                    let Some(command) = command else { return Ok(()) };
-                    if write.write_all(&encode(&session.tell(command))).await.is_err() {
-                        break;
-                    }
+                if let Some((id, quality)) = session.rejected.take() {
+                    resolver.forget(&id, quality);
                 }
+                answer
             }
-        }
+            media = &mut resolving => {
+                resolving = pending().boxed();
+                session.open(media.as_deref())
+            }
+            command = commands.next() => {
+                let Some(command) = command else { return Ok(()) };
+                if let Command::Load(load) = &command {
+                    resolving = match &load.video {
+                        Some(id) => resolver.clone().resolve(id.clone(), load.quality).boxed(),
+                        None => ready(None).boxed(),
+                    };
+                }
+                session.tell(command)
+            }
+        };
     }
     let _ = timeout(EXIT_TIMEOUT, child.wait()).await;
     Ok(())
@@ -208,7 +231,12 @@ fn encode(messages: &[Value]) -> Vec<u8> {
 
 /// Avisos que se piden a `mpv` al abrirlo.
 fn setup() -> Vec<Value> {
-    let mut messages = vec![json!({"command": ["request_log_messages", "error"]})];
+    let mut messages = vec![
+        json!({"command": ["request_log_messages", "error"]}),
+        // YouTube frena las descargas que se piden en trozos mayores.
+        json!({"command": ["set_property", "curl-max-request-size", 10_485_760]}),
+        json!({"command": ["set_property", "stream-lavf-o", {"request_size": "10485760"}]}),
+    ];
     for (id, name) in ["pause", "time-pos", "duration", "paused-for-cache"]
         .into_iter()
         .enumerate()
@@ -218,14 +246,51 @@ fn setup() -> Vec<Value> {
     messages
 }
 
+/// Direcciones para `mpv`, que las lee como un solo archivo.
+fn edl(streams: &[String]) -> String {
+    let streams: Vec<String> = streams
+        .iter()
+        .map(|url| format!("!new_stream;!no_clip;!no_chapters;{}", quote(url)))
+        .collect();
+    format!("edl://{}", streams.join(";"))
+}
+
+/// Se descargan solo si se eligen.
+fn add_subtitle(subtitle: &Subtitle) -> Value {
+    let codec = match subtitle.format.as_str() {
+        "srt" => "subrip",
+        "vtt" => "webvtt",
+        other => other,
+    };
+    let url = format!(
+        "edl://!no_clip;!delay_open,media_type=sub,codec={};{}",
+        quote(codec),
+        quote(&subtitle.url)
+    );
+    json!({"command": ["sub-add", url, "auto", subtitle.name, subtitle.language]})
+}
+
+/// `%longitud%texto`: así ningún carácter tiene un significado especial.
+fn quote(text: &str) -> String {
+    format!("%{}%{text}", text.len())
+}
+
 /// Traduce entre Fastube y los mensajes de `mpv`.
 #[derive(Default)]
 struct Session {
-    load: u64,
+    load: Option<Load>,
+    /// Abierto por la vía rápida: si falla, queda la lenta.
+    fast: bool,
+    /// Lo que se consultó y no sirvió.
+    rejected: Option<(VideoId, Quality)>,
+    /// Capítulos y subtítulos, para cuando se abra.
+    extras: Vec<Value>,
     /// Número que `mpv` le ha dado; así se ignora el final de los anteriores.
     entry: Option<u64>,
     /// Ya se ve la imagen o se oye el sonido.
     started: bool,
+    /// Ya se avisó de que empezó.
+    announced: bool,
     problem: Option<String>,
     status: Status,
     sent: Option<Status>,
@@ -246,29 +311,21 @@ struct Reply {
 }
 
 impl Session {
+    fn number(&self) -> u64 {
+        self.load.as_ref().map_or(0, |load| load.number)
+    }
+
     fn tell(&mut self, command: Command) -> Vec<Value> {
         match command {
             Command::Load(load) => {
                 *self = Self {
-                    load: load.number,
+                    load: Some(load),
                     ..Self::default()
                 };
                 vec![
+                    json!({"command": ["stop"]}),
                     // La pausa se mantendría de un vídeo a otro.
                     json!({"command": ["set_property", "pause", false]}),
-                    json!({
-                        "command": {
-                            "name": "loadfile",
-                            "url": load.url,
-                            "flags": "replace",
-                            "options": {
-                                "start": load.start.to_string(),
-                                "ytdl-format": load.quality.format(),
-                                "force-media-title": load.title,
-                            },
-                        },
-                        "request_id": load.number,
-                    }),
                 ]
             }
             Command::Pause(paused) => {
@@ -278,52 +335,116 @@ impl Session {
         }
     }
 
-    fn hear(&mut self, line: &[u8]) -> Option<Event> {
-        let reply: Reply = serde_json::from_slice(line).ok()?;
-        let Some(event) = reply.event else {
+    /// Abre el vídeo con lo consultado o, si no hay nada, deja que `mpv` llame a
+    /// `yt-dlp`.
+    fn open(&mut self, media: Option<&Media>) -> Vec<Value> {
+        let Some(load) = &self.load else {
+            return Vec::new();
+        };
+        let mut options = json!({
+            "start": load.start.to_string(),
+            "force-media-title": load.title,
+        });
+        self.fast = media.is_some();
+        self.extras.clear();
+        let url = match media {
+            Some(media) => {
+                if let Some(agent) = &media.user_agent {
+                    options["user-agent"] = json!(agent);
+                }
+                if !media.chapters.is_empty() {
+                    let chapters: Vec<Value> = media
+                        .chapters
+                        .iter()
+                        .map(|c| json!({"title": c.title.as_deref().unwrap_or(""), "time": c.start_time}))
+                        .collect();
+                    self.extras
+                        .push(json!({"command": ["set_property", "chapter-list", chapters]}));
+                }
+                self.extras.extend(media.subtitles.iter().map(add_subtitle));
+                edl(&media.streams)
+            }
+            None => {
+                options["ytdl-format"] = json!(load.quality.format());
+                load.url.clone()
+            }
+        };
+        vec![json!({
+            "command": {"name": "loadfile", "url": url, "flags": "replace", "options": options},
+            "request_id": load.number,
+        })]
+    }
+
+    /// Lo que hay que contar a Fastube y lo que hay que responder a `mpv`.
+    fn hear(&mut self, line: &[u8]) -> (Option<Event>, Vec<Value>) {
+        let Ok(reply) = serde_json::from_slice::<Reply>(line) else {
+            return (None, Vec::new());
+        };
+        let number = self.number();
+        let Some(event) = &reply.event else {
             // Solo las cargas llevan un número distinto de 0.
-            if self.load == 0 || reply.request_id != Some(self.load) {
-                return None;
+            if number == 0 || reply.request_id != Some(number) {
+                return (None, Vec::new());
             }
             self.entry = reply.data["playlist_entry_id"].as_u64();
             return match reply.error.as_deref() {
-                Some("success") => None,
-                error => Some(self.ended(Err(error.unwrap_or("sin respuesta").to_owned()))),
+                Some("success") => (None, Vec::new()),
+                error => self.failed(error.unwrap_or("sin respuesta")),
             };
         };
-        match event.as_str() {
-            "property-change" => self.property(&reply.name?, &reply.data),
-            "playback-restart" if self.entry.is_some() && !self.started => {
+        let current = self.entry.is_some() && self.entry == reply.playlist_entry_id;
+        match (event.as_str(), reply.reason.as_deref()) {
+            ("property-change", _) => {
+                let name = reply.name.unwrap_or_default();
+                (self.property(&name, &reply.data), Vec::new())
+            }
+            ("file-loaded", _) if self.entry.is_some() => (None, std::mem::take(&mut self.extras)),
+            ("playback-restart", _) if self.entry.is_some() && !self.started => {
                 self.started = true;
-                Some(Event::Playing(self.load))
+                let first = !std::mem::replace(&mut self.announced, true);
+                (first.then_some(Event::Playing(number)), Vec::new())
             }
-            "log-message" => {
+            ("log-message", _) => {
                 if self.problem.is_none() {
-                    self.problem = error_detail(&reply.text?);
+                    self.problem = reply.text.as_deref().and_then(error_detail);
                 }
-                None
+                (None, Vec::new())
             }
-            "end-file" if self.entry.is_some() && self.entry == reply.playlist_entry_id => {
-                match reply.reason.as_deref() {
-                    Some("eof") => Some(self.ended(Ok(()))),
-                    Some("error") => {
-                        let detail = reply.file_error.unwrap_or("error de mpv".to_owned());
-                        Some(self.ended(Err(detail)))
-                    }
-                    // Sustituido por otro, o `mpv` se está cerrando.
-                    _ => None,
-                }
+            ("end-file", Some("eof")) if current => {
+                self.stopped();
+                (Some(Event::Ended(number, Ok(()))), Vec::new())
             }
-            _ => None,
+            ("end-file", Some("error")) if current => {
+                self.failed(reply.file_error.as_deref().unwrap_or("error de mpv"))
+            }
+            // Incluye los finales de los vídeos sustituidos y el cierre de `mpv`.
+            _ => (None, Vec::new()),
         }
     }
 
-    fn ended(&mut self, result: Result<(), String>) -> Event {
+    fn stopped(&mut self) {
         self.started = false;
         self.entry = None;
+    }
+
+    /// Si era la vía rápida, sigue por la lenta desde donde iba.
+    fn failed(&mut self, detail: &str) -> (Option<Event>, Vec<Value>) {
+        let started = self.started;
+        self.stopped();
+        if self.fast
+            && let Some(load) = &mut self.load
+        {
+            if started {
+                load.start = self.status.position;
+            }
+            self.rejected = load.video.clone().map(|id| (id, load.quality));
+            self.problem = None;
+            return (None, self.open(None));
+        }
         // El motivo de `yt-dlp` explica más que el de `mpv`.
-        let result = result.map_err(|e| Error::Player(self.problem.take().unwrap_or(e)));
-        Event::Ended(self.load, result)
+        let detail = self.problem.take().unwrap_or_else(|| detail.to_owned());
+        let end = Event::Ended(self.number(), Err(Error::Player(detail)));
+        (Some(end), Vec::new())
     }
 
     /// `mpv` avisa en cada fotograma; solo interesa si cambia algo visible.
@@ -341,7 +462,7 @@ impl Session {
             return None;
         }
         self.sent = Some(self.status);
-        Some(Event::Status(self.load, self.status))
+        Some(Event::Status(self.number(), self.status))
     }
 }
 
@@ -355,6 +476,10 @@ fn error_detail(line: &str) -> Option<String> {
     Some(detail.trim().chars().take(300).collect())
 }
 
+/// Las pruebas con `mpv` de verdad van de una en una.
+#[cfg(test)]
+pub static ONE_MPV: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -363,6 +488,7 @@ mod tests {
     fn load(number: u64, url: &str) -> Load {
         Load {
             number,
+            video: None,
             url: url.to_owned(),
             title: "Uno, «dos»: \"tres\"".to_owned(),
             quality: Quality(360),
@@ -384,13 +510,14 @@ mod tests {
     #[test]
     fn traduce_los_avisos_de_mpv() {
         let mut session = Session::default();
-        let mut hear = |line: &str| session.hear(line.as_bytes());
+        let mut hear = |line: &str| session.hear(line.as_bytes()).0;
         assert_eq!(hear(r#"{"event":"idle"}"#), None);
         assert_eq!(hear("no es json"), None);
 
-        let sent = session.tell(Command::Load(load(1, "a")));
-        assert_eq!(sent[1]["command"]["options"]["start"], "0");
-        let mut hear = |line: &str| session.hear(line.as_bytes());
+        session.tell(Command::Load(load(1, "a")));
+        let sent = session.open(None);
+        assert_eq!(sent[0]["command"]["options"]["start"], "0");
+        let mut hear = |line: &str| session.hear(line.as_bytes()).0;
         hear(r#"{"data":{"playlist_entry_id":7},"request_id":1,"error":"success"}"#);
         // El final del vídeo anterior no cuenta.
         assert_eq!(
@@ -445,7 +572,8 @@ mod tests {
     fn da_el_motivo_de_yt_dlp() {
         let mut session = Session::default();
         session.tell(Command::Load(load(2, "a")));
-        let mut hear = |line: &str| session.hear(line.as_bytes());
+        session.open(None);
+        let mut hear = |line: &str| session.hear(line.as_bytes()).0;
         hear(r#"{"data":{"playlist_entry_id":2},"request_id":2,"error":"success"}"#);
         hear(
             r#"{"event":"log-message","prefix":"ytdl_hook","level":"error","text":"ERROR: [youtube] AAAAAAAAAAA: Private video\n"}"#,
@@ -459,9 +587,50 @@ mod tests {
         );
     }
 
+    /// Si las direcciones no sirven, se recurre a `yt-dlp` una sola vez.
+    #[test]
+    fn la_via_rapida_tiene_repuesto() {
+        let id = VideoId::try_from("5C_HPTJg5ek".to_owned()).unwrap();
+        let mut session = Session::default();
+        session.tell(Command::Load(Load {
+            video: Some(id.clone()),
+            ..load(1, "https://lenta")
+        }));
+        let media = Media::test(&["https://v;x", "https://a"]);
+        let url = session.open(Some(&media))[0]["command"]["url"].clone();
+        assert_eq!(
+            url,
+            "edl://!new_stream;!no_clip;!no_chapters;%11%https://v;x;!new_stream;!no_clip;!no_chapters;%9%https://a"
+        );
+        session.hear(br#"{"data":{"playlist_entry_id":1},"request_id":1,"error":"success"}"#);
+        let (_, extras) = session.hear(br#"{"event":"file-loaded"}"#);
+        assert_eq!(extras.len(), 2, "capítulos y un subtítulo");
+        assert_eq!(
+            session.hear(br#"{"event":"playback-restart"}"#).0,
+            Some(Event::Playing(1))
+        );
+        session.hear(br#"{"event":"property-change","name":"time-pos","data":42.5}"#);
+
+        let (event, retry) =
+            session.hear(br#"{"event":"end-file","reason":"error","playlist_entry_id":1}"#);
+        assert_eq!(event, None);
+        assert_eq!(retry[0]["command"]["url"], "https://lenta");
+        assert_eq!(retry[0]["command"]["options"]["start"], "42");
+        assert_eq!(session.rejected, Some((id, Quality(360))));
+        session.hear(br#"{"data":{"playlist_entry_id":2},"request_id":1,"error":"success"}"#);
+        assert_eq!(
+            session.hear(br#"{"event":"playback-restart"}"#).0,
+            None,
+            "ya se avisó"
+        );
+        let (event, retry) =
+            session.hear(br#"{"event":"end-file","reason":"error","playlist_entry_id":2}"#);
+        assert!(matches!(event, Some(Event::Ended(1, Err(_)))) && retry.is_empty());
+    }
+
     fn start() -> (UnboundedSender<Command>, impl Stream<Item = Event> + Unpin) {
         let (sender, commands) = unbounded();
-        (sender, Box::pin(open(commands)))
+        (sender, Box::pin(open(commands, Resolver::default())))
     }
 
     /// El primer aviso que cumple `wanted`.
@@ -485,6 +654,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "abre mpv"]
     async fn controla_mpv_sin_cerrarlo_entre_videos() {
+        let _turn = ONE_MPV.lock().await;
         let (send, mut events) = start();
         let tell = |command| send.unbounded_send(command).unwrap();
         tell(Command::Load(load(1, "av://lavfi:testsrc=duration=60")));
@@ -522,7 +692,55 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "usa la red y abre mpv"]
+    async fn la_via_rapida_abre_antes() {
+        let _turn = ONE_MPV.lock().await;
+        let video = |number, id: &str| {
+            let id = VideoId::try_from(id.to_owned()).unwrap();
+            Load {
+                // Si se recurriera a la vía lenta, fallaría.
+                url: "no-existe.mkv".to_owned(),
+                video: Some(id),
+                ..load(number, "")
+            }
+        };
+        let resolver = Resolver::default();
+        resolver.clone().warm(Quality(360)).await;
+        sleep(Duration::from_secs(6)).await;
+        let (send, commands) = unbounded();
+        let mut events = Box::pin(open(commands, resolver.clone()));
+        let tell = |command| send.unbounded_send(command).unwrap();
+
+        let time = Instant::now();
+        tell(Command::Load(video(1, "aircAruvnKk")));
+        until(&mut events, |e| *e == Event::Playing(1)).await;
+        println!("con yt-dlp listo: {:.1?}", time.elapsed());
+        assert!(time.elapsed() < Duration::from_secs(12));
+        tell(Command::Seek(900));
+        until(
+            &mut events,
+            |e| matches!(e, Event::Status(1, s) if s.position >= 902),
+        )
+        .await;
+
+        let next = VideoId::try_from("5C_HPTJg5ek".to_owned()).unwrap();
+        // Puede tocar dos veces una dirección limitada.
+        while resolver
+            .clone()
+            .resolve(next.clone(), Quality(360))
+            .await
+            .is_none()
+        {}
+        let time = Instant::now();
+        tell(Command::Load(video(2, "5C_HPTJg5ek")));
+        until(&mut events, |e| *e == Event::Playing(2)).await;
+        println!("ya consultado: {:.1?}", time.elapsed());
+        assert!(time.elapsed() < Duration::from_secs(4));
+    }
+
+    #[tokio::test]
+    #[ignore = "usa la red y abre mpv"]
     async fn un_video_inexistente_da_un_error_claro() {
+        let _turn = ONE_MPV.lock().await;
         let (send, mut events) = start();
         let url = "https://www.youtube.com/watch?v=AAAAAAAAAAA";
         send.unbounded_send(Command::Load(load(1, url))).unwrap();
