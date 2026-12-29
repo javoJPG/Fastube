@@ -1,11 +1,37 @@
-use iced::widget::{button, center, column, container, row, scrollable, text, text_input};
-use iced::{Center, Element, Fill, Task, Theme, task};
+use std::collections::HashMap;
+use std::num::NonZeroUsize;
+use std::time::Duration;
+
+use iced::widget::image::Handle as Picture;
+use iced::widget::{
+    button, center, column, container, grid, operation, responsive, row, scrollable, stack, text,
+    text_input,
+};
+use iced::{Center, Element, Event, Fill, Subscription, Task, event, keyboard, task};
+use lru::LruCache;
 
 use crate::error::Error;
-use crate::models::{Video, format_duration};
-use crate::services::{player, youtube};
+use crate::models::{Video, VideoId};
+use crate::services::youtube::Page;
+use crate::services::{player, thumbnails, youtube};
+use crate::ui::suggestions::suggestions;
+use crate::ui::theme;
+use crate::ui::video_card::{self, video_card};
+
+#[cfg(feature = "medir")]
+pub mod medir;
 
 const SEARCH_INPUT: &str = "search";
+const RESULTS: &str = "results";
+const PAGE_PADDING: f32 = 16.0;
+const SEARCH_HEIGHT: f32 = 42.0;
+/// Miniaturas en memoria; el resto se vuelve a leer del disco.
+const MAX_THUMBNAILS: NonZeroUsize = NonZeroUsize::new(100).unwrap();
+const SUGGEST_DELAY: Duration = Duration::from_millis(300);
+/// Tiempo sin moverse para dar por terminado el desplazamiento.
+const SCROLL_END: Duration = Duration::from_millis(150);
+const SUGGEST_MIN_CHARS: usize = 2;
+const MAX_SUGGESTIONS: usize = 8;
 
 #[derive(Default)]
 struct State {
@@ -17,6 +43,10 @@ struct State {
     search_id: u64,
     /// Al sustituirlas se cancela la tarea y se cierra su proceso.
     search_task: Option<task::Handle>,
+    suggestions: Vec<String>,
+    suggest_task: Option<task::Handle>,
+    thumbnails: Thumbnails,
+    scroll: Scroll,
     playback: Option<Playback>,
     play_id: u64,
     play_task: Option<task::Handle>,
@@ -27,8 +57,45 @@ enum Results {
     #[default]
     Idle,
     Loading,
-    Loaded(Vec<Video>),
+    Loaded(List),
     Failed(Error),
+}
+
+struct List {
+    videos: Vec<Video>,
+    next: Option<String>,
+    more: More,
+}
+
+/// Estado de «Cargar más».
+enum More {
+    Idle,
+    Loading,
+    Failed(Error),
+}
+
+struct Thumbnails {
+    ready: LruCache<VideoId, Picture>,
+    /// Descargas en curso; quitarlas de aquí las cancela.
+    loading: HashMap<VideoId, task::Handle>,
+}
+
+impl Default for Thumbnails {
+    fn default() -> Self {
+        Self {
+            ready: LruCache::new(MAX_THUMBNAILS),
+            loading: HashMap::new(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Scroll {
+    offset: f32,
+    /// Alterna para repintar de una vez; ver [`theme::page`].
+    repaint: bool,
+    /// Presente mientras dura el movimiento.
+    moving: Option<task::Handle>,
 }
 
 struct Playback {
@@ -43,11 +110,22 @@ enum PlaybackStatus {
 }
 
 #[derive(Debug, Clone)]
-enum Message {
+pub enum Message {
     QueryChanged(String),
     Search,
     Retry,
-    SearchDone(u64, Result<Vec<Video>, Error>),
+    SearchDone(u64, Result<Page, Error>),
+    LoadMore,
+    MoreDone(u64, Result<Page, Error>),
+    /// Texto para el que se pidieron, y las sugerencias.
+    Suggested(String, Vec<String>),
+    SuggestionChosen(String),
+    SuggestionsDismissed,
+    Scrolled(f32),
+    ScrollStopped,
+    CardShown(VideoId),
+    CardHidden(VideoId),
+    ThumbnailLoaded(VideoId, Option<Picture>),
     Play(Video),
     Player(u64, player::Event),
 }
@@ -59,39 +137,120 @@ pub fn run() -> iced::Result {
 fn application() -> iced::Application<impl iced::Program<State = State, Message = Message>> {
     iced::application(boot, update, view)
         .title("Fastube")
-        .theme(Theme::Dark)
+        .theme(|_: &State| theme::fastube())
+        .style(|state, theme| theme::page(theme, state.scroll.repaint))
+        .subscription(subscription)
         .window_size((1100.0, 720.0))
 }
 
 fn boot() -> (State, Task<Message>) {
     (
         State::default(),
-        iced::widget::operation::focus(SEARCH_INPUT),
+        Task::batch([
+            operation::focus(SEARCH_INPUT),
+            Task::future(thumbnails::prune()).discard(),
+        ]),
     )
+}
+
+fn subscription(state: &State) -> Subscription<Message> {
+    if state.suggestions.is_empty() {
+        return Subscription::none();
+    }
+    event::listen_with(|event, _status, _window| match event {
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(keyboard::key::Named::Escape),
+            ..
+        }) => Some(Message::SuggestionsDismissed),
+        _ => None,
+    })
 }
 
 fn update(state: &mut State, message: Message) -> Task<Message> {
     match message {
         Message::QueryChanged(query) => {
             state.query = query;
+            suggest(state)
+        }
+        Message::Suggested(query, suggestions) => {
+            if query == state.query.trim() {
+                state.suggest_task = None;
+                state.suggestions = suggestions;
+                state.suggestions.truncate(MAX_SUGGESTIONS);
+            }
             Task::none()
         }
-        Message::Search => {
-            let query = state.query.trim().to_owned();
-            if query.is_empty() {
-                return Task::none();
-            }
-            state.submitted = query;
-            search(state)
+        Message::SuggestionsDismissed => {
+            close_suggestions(state);
+            // Escape también quita el foco, y lo normal es seguir escribiendo.
+            operation::focus(SEARCH_INPUT)
         }
+        Message::SuggestionChosen(suggestion) => {
+            state.query = suggestion;
+            submit(state)
+        }
+        Message::Search => submit(state),
         Message::Retry => search(state),
         Message::SearchDone(id, result) => {
             if id == state.search_id {
                 state.search_task = None;
                 state.results = match result {
-                    Ok(videos) => Results::Loaded(videos),
+                    Ok(page) => Results::Loaded(List {
+                        videos: without_repeated(&[], page.videos),
+                        next: page.next,
+                        more: More::Idle,
+                    }),
                     Err(error) => Results::Failed(error),
                 };
+            }
+            Task::none()
+        }
+        Message::LoadMore => load_more(state),
+        Message::MoreDone(id, result) => {
+            if id == state.search_id
+                && let Results::Loaded(list) = &mut state.results
+            {
+                state.search_task = None;
+                match result {
+                    Ok(page) => {
+                        let new = without_repeated(&list.videos, page.videos);
+                        list.videos.extend(new);
+                        list.next = page.next;
+                        list.more = More::Idle;
+                    }
+                    Err(error) => list.more = More::Failed(error),
+                }
+            }
+            Task::none()
+        }
+        Message::Scrolled(offset) => {
+            if offset == state.scroll.offset {
+                return Task::none();
+            }
+            state.scroll.offset = offset;
+            state.scroll.repaint = !state.scroll.repaint;
+            let (task, handle) = Task::future(async {
+                tokio::time::sleep(SCROLL_END).await;
+                Message::ScrollStopped
+            })
+            .abortable();
+            state.scroll.moving = Some(handle.abort_on_drop());
+            task
+        }
+        Message::ScrollStopped => {
+            state.scroll.moving = None;
+            state.scroll.repaint = !state.scroll.repaint;
+            Task::none()
+        }
+        Message::CardShown(id) => load_thumbnail(state, id),
+        Message::CardHidden(id) => {
+            state.thumbnails.loading.remove(&id);
+            Task::none()
+        }
+        Message::ThumbnailLoaded(id, picture) => {
+            state.thumbnails.loading.remove(&id);
+            if let Some(picture) = picture {
+                state.thumbnails.ready.put(id, picture);
             }
             Task::none()
         }
@@ -126,7 +285,18 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
     }
 }
 
+fn submit(state: &mut State) -> Task<Message> {
+    let query = state.query.trim().to_owned();
+    if query.is_empty() {
+        return Task::none();
+    }
+    state.submitted = query;
+    search(state)
+}
+
 fn search(state: &mut State) -> Task<Message> {
+    close_suggestions(state);
+    state.thumbnails.loading.clear();
     state.search_id += 1;
     let id = state.search_id;
     let (task, handle) = Task::perform(youtube::search(state.submitted.clone()), move |result| {
@@ -135,7 +305,86 @@ fn search(state: &mut State) -> Task<Message> {
     .abortable();
     state.search_task = Some(handle.abort_on_drop());
     state.results = Results::Loading;
+    state.scroll = Scroll::default();
     task
+}
+
+fn load_more(state: &mut State) -> Task<Message> {
+    let Results::Loaded(list) = &mut state.results else {
+        return Task::none();
+    };
+    let Some(token) = list.next.clone() else {
+        return Task::none();
+    };
+    if matches!(list.more, More::Loading) {
+        return Task::none();
+    }
+    list.more = More::Loading;
+    let id = state.search_id;
+    let (task, handle) = Task::perform(youtube::search_more(token), move |result| {
+        Message::MoreDone(id, result)
+    })
+    .abortable();
+    state.search_task = Some(handle.abort_on_drop());
+    task
+}
+
+/// Espera a que se deje de escribir y pide sugerencias.
+fn suggest(state: &mut State) -> Task<Message> {
+    state.suggest_task = None;
+    let query = state.query.trim().to_owned();
+    if query.chars().count() < SUGGEST_MIN_CHARS {
+        state.suggestions.clear();
+        return Task::none();
+    }
+    let (task, handle) = Task::future(async move {
+        tokio::time::sleep(SUGGEST_DELAY).await;
+        // Son una ayuda: si fallan no hay nada que avisar.
+        let suggestions = youtube::suggest(query.clone()).await.unwrap_or_default();
+        Message::Suggested(query, suggestions)
+    })
+    .abortable();
+    state.suggest_task = Some(handle.abort_on_drop());
+    task
+}
+
+fn close_suggestions(state: &mut State) {
+    state.suggest_task = None;
+    state.suggestions.clear();
+}
+
+fn load_thumbnail(state: &mut State, id: VideoId) -> Task<Message> {
+    let Results::Loaded(list) = &state.results else {
+        return Task::none();
+    };
+    // `get` la marca además como usada hace poco.
+    if state.thumbnails.ready.get(&id).is_some() || state.thumbnails.loading.contains_key(&id) {
+        return Task::none();
+    }
+    let Some(url) = list
+        .videos
+        .iter()
+        .find(|video| video.id == id)
+        .and_then(|video| video.thumbnail.clone())
+    else {
+        return Task::none();
+    };
+    let (task, handle) = Task::perform(thumbnails::load(id.clone(), url), {
+        let id = id.clone();
+        move |picture| Message::ThumbnailLoaded(id, picture)
+    })
+    .abortable();
+    state.thumbnails.loading.insert(id, handle.abort_on_drop());
+    task
+}
+
+/// YouTube repite vídeos entre páginas, y a veces dentro de la misma.
+fn without_repeated(current: &[Video], new: Vec<Video>) -> Vec<Video> {
+    let mut seen: std::collections::HashSet<VideoId> =
+        current.iter().map(|video| video.id.clone()).collect();
+    new.into_iter()
+        .filter(|video| seen.insert(video.id.clone()))
+        .collect()
 }
 
 fn view(state: &State) -> Element<'_, Message> {
@@ -149,19 +398,29 @@ fn view(state: &State) -> Element<'_, Message> {
             .padding(10)
             .on_press_maybe((!state.query.trim().is_empty()).then_some(Message::Search)),
     ]
-    .spacing(8);
+    .spacing(8)
+    .height(SEARCH_HEIGHT);
 
-    let mut page = column![search_bar, results(state)].spacing(12).padding(16);
+    let mut page = column![search_bar, results(state)]
+        .spacing(12)
+        .padding(PAGE_PADDING);
     if let Some(playback) = &state.playback {
         page = page.push(playback_bar(playback));
     }
-    page.into()
+    // La segunda capa existe siempre: si no, el campo perdería el foco al salir.
+    stack![
+        page,
+        suggestions(&state.suggestions, PAGE_PADDING, SEARCH_HEIGHT)
+    ]
+    .into()
 }
 
 fn results(state: &State) -> Element<'_, Message> {
     match &state.results {
-        Results::Idle => center(text("Busca un vídeo para empezar.")).into(),
-        Results::Loading => center(text(format!("Buscando «{}»…", state.submitted))).into(),
+        Results::Idle => center(text("Busca un vídeo para empezar.").style(theme::muted)).into(),
+        Results::Loading => {
+            center(text(format!("Buscando «{}»…", state.submitted)).style(theme::muted)).into()
+        }
         Results::Failed(error) => center(
             column![
                 text(error.to_string()).center(),
@@ -171,40 +430,57 @@ fn results(state: &State) -> Element<'_, Message> {
             .align_x(Center),
         )
         .into(),
-        Results::Loaded(videos) if videos.is_empty() => {
+        Results::Loaded(list) if list.videos.is_empty() => {
             center(text(format!("Sin resultados para «{}».", state.submitted))).into()
         }
-        Results::Loaded(videos) => {
-            scrollable(column(videos.iter().map(video_row)).spacing(4).width(Fill))
-                .height(Fill)
-                .spacing(8)
-                .into()
-        }
+        Results::Loaded(list) => video_grid(list, &state.thumbnails, state.scroll.moving.is_some()),
     }
 }
 
-fn video_row(video: &Video) -> Element<'_, Message> {
-    let duration = video.duration_s.map(format_duration).unwrap_or_default();
-    button(
-        row![
-            column![
-                text(&video.title),
-                text(video.channel_name.as_deref().unwrap_or("Canal desconocido"))
-                    .size(13)
-                    .style(text::secondary),
-            ]
-            .spacing(2)
-            .width(Fill),
-            text(duration).size(14),
-        ]
-        .spacing(16)
-        .align_y(Center),
-    )
-    .style(button::subtle)
-    .padding(10)
-    .width(Fill)
-    .on_press_with(|| Message::Play(video.clone()))
+fn video_grid<'a>(
+    list: &'a List,
+    thumbnails: &'a Thumbnails,
+    moving: bool,
+) -> Element<'a, Message> {
+    const SCROLLBAR: f32 = 18.0;
+    responsive(move |size| {
+        let (columns, width, height) = video_card::layout(size.width - SCROLLBAR);
+        let cards = grid(
+            list.videos
+                .iter()
+                .map(|video| video_card(video, thumbnails.ready.peek(&video.id), width, moving)),
+        )
+        .columns(columns)
+        .spacing(video_card::GAP)
+        .height(grid::aspect_ratio(width, height));
+
+        scrollable(column![cards, load_more_footer(list)].spacing(8))
+            .id(RESULTS)
+            .on_scroll(|viewport| Message::Scrolled(viewport.absolute_offset().y))
+            .height(Fill)
+            .spacing(8)
+            .into()
+    })
     .into()
+}
+
+fn load_more_footer(list: &List) -> Element<'_, Message> {
+    let content: Element<'_, Message> = match &list.more {
+        _ if list.next.is_none() => text("No hay más resultados.").style(theme::muted).into(),
+        More::Idle => button("Cargar más")
+            .padding(10)
+            .on_press(Message::LoadMore)
+            .into(),
+        More::Loading => text("Cargando más…").style(theme::muted).into(),
+        More::Failed(error) => column![
+            text(error.to_string()).center().style(text::danger),
+            button("Reintentar").on_press(Message::LoadMore),
+        ]
+        .spacing(8)
+        .align_x(Center)
+        .into(),
+    };
+    container(content).center_x(Fill).padding(16).into()
 }
 
 fn playback_bar(playback: &Playback) -> Element<'_, Message> {
@@ -222,7 +498,7 @@ fn playback_bar(playback: &Playback) -> Element<'_, Message> {
             .push(button("Reintentar").on_press_with(|| Message::Play(playback.video.clone())));
     }
     container(content)
-        .style(container::rounded_box)
+        .style(theme::panel)
         .padding(12)
         .width(Fill)
         .into()
@@ -239,6 +515,39 @@ mod tests {
             title: "Rust".into(),
             channel_name: None,
             duration_s: None,
+            published_text: None,
+            views_text: None,
+            thumbnail: Some("https://i.ytimg.com/x.jpg".into()),
+        }
+    }
+
+    fn page(ids: &[&str], next: Option<&str>) -> Page {
+        let videos = ids
+            .iter()
+            .map(|id| Video {
+                id: VideoId::try_from((*id).to_owned()).unwrap(),
+                ..video()
+            })
+            .collect();
+        Page {
+            videos,
+            next: next.map(str::to_owned),
+        }
+    }
+
+    /// Estado con una búsqueda ya resuelta.
+    fn with_results(page: Page) -> State {
+        let mut state = State::default();
+        send(&mut state, Message::QueryChanged("rust".into()));
+        send(&mut state, Message::Search);
+        send(&mut state, Message::SearchDone(1, Ok(page)));
+        state
+    }
+
+    fn list(state: &State) -> &List {
+        match &state.results {
+            Results::Loaded(list) => list,
+            _ => panic!("no hay resultados"),
         }
     }
 
@@ -262,7 +571,10 @@ mod tests {
         send(&mut state, Message::Search);
         send(&mut state, Message::QueryChanged("dos".into()));
         send(&mut state, Message::Search);
-        send(&mut state, Message::SearchDone(1, Ok(vec![video()])));
+        send(
+            &mut state,
+            Message::SearchDone(1, Ok(page(&["5C_HPTJg5ek"], None))),
+        );
         assert!(matches!(state.results, Results::Loading));
         send(&mut state, Message::SearchDone(2, Err(Error::Network)));
         assert!(matches!(state.results, Results::Failed(Error::Network)));
@@ -297,6 +609,93 @@ mod tests {
         assert!(state.playback.is_none());
     }
 
+    #[test]
+    fn anade_la_pagina_siguiente_sin_repetir() {
+        let mut state = with_results(page(
+            &["aaaaaaaaaaa", "aaaaaaaaaaa", "bbbbbbbbbbb"],
+            Some("t"),
+        ));
+        assert_eq!(list(&state).videos.len(), 2);
+        send(&mut state, Message::LoadMore);
+        assert!(matches!(list(&state).more, More::Loading));
+        send(&mut state, Message::MoreDone(1, Err(Error::Network)));
+        assert!(matches!(list(&state).more, More::Failed(Error::Network)));
+        assert_eq!(list(&state).videos.len(), 2, "un fallo no borra la lista");
+        send(&mut state, Message::LoadMore);
+        let more = page(&["bbbbbbbbbbb", "ccccccccccc"], None);
+        send(&mut state, Message::MoreDone(1, Ok(more)));
+        assert_eq!(list(&state).videos.len(), 3);
+        send(&mut state, Message::LoadMore);
+        assert!(
+            matches!(list(&state).more, More::Idle),
+            "no hay más páginas"
+        );
+    }
+
+    #[test]
+    fn descarta_la_pagina_de_una_busqueda_anterior() {
+        let mut state = with_results(page(&["aaaaaaaaaaa"], Some("t")));
+        send(&mut state, Message::LoadMore);
+        send(&mut state, Message::Search);
+        send(
+            &mut state,
+            Message::SearchDone(2, Ok(page(&["bbbbbbbbbbb"], None))),
+        );
+        send(
+            &mut state,
+            Message::MoreDone(1, Ok(page(&["ccccccccccc"], None))),
+        );
+        assert_eq!(list(&state).videos.len(), 1);
+    }
+
+    #[test]
+    fn las_sugerencias_siguen_al_texto() {
+        let mut state = State::default();
+        send(&mut state, Message::QueryChanged("rus".into()));
+        send(&mut state, Message::QueryChanged("rust".into()));
+        send(
+            &mut state,
+            Message::Suggested("rus".into(), vec!["rusia".into()]),
+        );
+        assert!(state.suggestions.is_empty());
+        let rust = vec!["rust book".to_owned()];
+        send(&mut state, Message::Suggested("rust".into(), rust));
+        assert_eq!(state.suggestions.len(), 1);
+        send(&mut state, Message::SuggestionChosen("rust book".into()));
+        assert_eq!(state.submitted, "rust book");
+        assert!(state.suggestions.is_empty() && state.suggest_task.is_none());
+    }
+
+    #[test]
+    fn carga_solo_las_miniaturas_a_la_vista() {
+        let mut state = with_results(page(&["aaaaaaaaaaa", "bbbbbbbbbbb"], None));
+        let id = |n: usize| {
+            list(&with_results(page(&["aaaaaaaaaaa", "bbbbbbbbbbb"], None))).videos[n]
+                .id
+                .clone()
+        };
+        send(&mut state, Message::CardShown(id(0)));
+        send(&mut state, Message::CardShown(id(1)));
+        assert_eq!(state.thumbnails.loading.len(), 2);
+        send(&mut state, Message::CardHidden(id(1)));
+        let picture = Picture::from_rgba(1, 1, vec![0; 4]);
+        send(&mut state, Message::ThumbnailLoaded(id(0), Some(picture)));
+        assert!(state.thumbnails.loading.is_empty());
+        send(&mut state, Message::CardShown(id(0)));
+        assert!(state.thumbnails.loading.is_empty(), "ya está en memoria");
+    }
+
+    #[test]
+    fn repinta_solo_si_la_lista_se_mueve() {
+        let mut state = with_results(page(&["aaaaaaaaaaa"], None));
+        send(&mut state, Message::Scrolled(25.0));
+        assert!(state.scroll.repaint && state.scroll.moving.is_some());
+        send(&mut state, Message::Scrolled(25.0));
+        assert!(state.scroll.repaint, "un aviso repetido no repinta");
+        send(&mut state, Message::ScrollStopped);
+        assert!(!state.scroll.repaint && state.scroll.moving.is_none());
+    }
+
     /// Maneja la aplicación entera, con sus tareas y procesos, pero sin ventana.
     mod completa {
         use std::process::Command;
@@ -317,7 +716,8 @@ mod tests {
         impl<P: iced::Program + 'static> App<P> {
             fn start(program: P) -> Self {
                 let (sender, events) = mpsc::channel(100);
-                let size = iced::Size::new(1100.0, 720.0);
+                // Tan alta que «Cargar más» queda a la vista sin desplazarse.
+                let size = iced::Size::new(1100.0, 6000.0);
                 let emulator = Emulator::new(sender, &program, Mode::Immediate, size);
                 let mut app = Self {
                     program,
@@ -378,9 +778,14 @@ mod tests {
         fn busca_reproduce_cambia_de_video_y_cierra() {
             let mut app = App::start(application());
             assert!(app.run("click (300, 36)"));
-            assert!(app.run("type \"fireship rust in 100 seconds\""));
-            assert!(app.run("type enter"));
+            assert!(app.run("type \"rust in 100 secon\""));
+            app.wait_for("rust in 100 seconds", 10);
+            assert!(app.run("click \"rust in 100 seconds\""));
             app.wait_for("Rust in 100 Seconds", 15);
+            app.wait_for("Cargar más", 1);
+            assert!(app.run("click \"Cargar más\""));
+            app.wait_for("Cargando más…", 1);
+            app.wait_for("Cargar más", 15);
 
             assert!(app.run("click \"Rust in 100 Seconds\""));
             app.wait_for("Abriendo vídeo… Puede tardar unos segundos.", 1);

@@ -15403,8 +15403,8 @@ var Text2 = class _Text {
   rtl;
   constructor(data) {
     if (this.isRunsData(data)) {
-      this.runs = data.runs.map((run) => run.emoji ? new EmojiRun(run) : new TextRun(run));
-      this.text = this.runs.map((run) => run.text).join("");
+      this.runs = data.runs.map((run2) => run2.emoji ? new EmojiRun(run2) : new TextRun(run2));
+      this.text = this.runs.map((run2) => run2.text).join("");
     } else {
       this.text = data?.simpleText;
     }
@@ -15441,19 +15441,19 @@ var Text2 = class _Text {
         startIndex: 0
       }
     ];
-    const style_runs = data.styleRuns?.map((run) => ({
-      ...run,
-      startIndex: run.startIndex ?? 0,
-      length: run.length ?? content.length
+    const style_runs = data.styleRuns?.map((run2) => ({
+      ...run2,
+      startIndex: run2.startIndex ?? 0,
+      length: run2.length ?? content.length
     }));
     if (style_runs?.length)
       this.processStyleRuns(runs, style_runs, data);
     if (command_runs?.length)
       this.processCommandRuns(runs, command_runs, data);
-    const normalized_attachment_runs = attachment_runs?.map((run) => ({
-      ...run,
-      startIndex: run.startIndex ?? 0,
-      length: run.length ?? 0
+    const normalized_attachment_runs = attachment_runs?.map((run2) => ({
+      ...run2,
+      startIndex: run2.startIndex ?? 0,
+      length: run2.length ?? 0
     }));
     if (normalized_attachment_runs?.length)
       this.processAttachmentRuns(runs, normalized_attachment_runs, data);
@@ -15553,7 +15553,7 @@ var Text2 = class _Text {
    * @returns The HTML.
    */
   toHTML() {
-    return this.runs ? this.runs.map((run) => run.toHTML()).join("") : this.text;
+    return this.runs ? this.runs.map((run2) => run2.toHTML()).join("") : this.text;
   }
   /**
    * Checks if the text is empty.
@@ -15571,8 +15571,8 @@ var Text2 = class _Text {
   }
 };
 function findMatchingRun(runs, response_run) {
-  return runs.find((run) => {
-    return run.startIndex <= response_run.startIndex && response_run.startIndex + response_run.length <= run.startIndex + run.text.length;
+  return runs.find((run2) => {
+    return run2.startIndex <= response_run.startIndex && response_run.startIndex + response_run.length <= run2.startIndex + run2.text.length;
   });
 }
 function insertSubRun(runs, original_run, response_run, properties_to_add) {
@@ -15873,10 +15873,10 @@ var UpdateChannelSwitcherPageAction = class extends YTNode {
   contents;
   constructor(data) {
     super();
-    const page = parser_exports.parseItem(data.page, ChannelSwitcherPage);
-    if (page) {
-      this.header = page.header;
-      this.contents = page.contents;
+    const page2 = parser_exports.parseItem(data.page, ChannelSwitcherPage);
+    if (page2) {
+      this.header = page2.header;
+      this.contents = page2.contents;
     }
   }
 };
@@ -24033,7 +24033,7 @@ var MusicResponsiveListItemFlexColumn = class extends YTNode {
 // node_modules/youtubei.js/dist/src/parser/classes/MusicResponsiveListItem.js
 var DURATION_TEXT = /^\d+(?::[0-5]\d)+$/;
 function findDurationText(runs) {
-  return runs?.findLast((run) => DURATION_TEXT.test(run.text))?.text;
+  return runs?.findLast((run2) => DURATION_TEXT.test(run2.text))?.text;
 }
 var MusicResponsiveListItem = class extends YTNode {
   static type = "MusicResponsiveListItem";
@@ -24162,7 +24162,7 @@ var MusicResponsiveListItem = class extends YTNode {
         seconds: timeToSeconds(duration_text)
       };
     }
-    const album_run = this.flex_columns.at(1)?.title.runs?.find((run) => isTextRun(run) && run.endpoint && run.endpoint.payload.browseId.startsWith("MPR")) || this.flex_columns.at(2)?.title.runs?.find((run) => isTextRun(run) && run.endpoint && run.endpoint.payload.browseId.startsWith("MPR"));
+    const album_run = this.flex_columns.at(1)?.title.runs?.find((run2) => isTextRun(run2) && run2.endpoint && run2.endpoint.payload.browseId.startsWith("MPR")) || this.flex_columns.at(2)?.title.runs?.find((run2) => isTextRun(run2) && run2.endpoint && run2.endpoint.payload.browseId.startsWith("MPR"));
     if (album_run && isTextRun(album_run)) {
       this.album = {
         id: album_run.endpoint?.payload?.browseId,
@@ -24170,26 +24170,26 @@ var MusicResponsiveListItem = class extends YTNode {
         endpoint: album_run.endpoint
       };
     }
-    const artist_runs = this.flex_columns.at(1)?.title.runs?.filter((run) => isTextRun(run) && run.endpoint && run.endpoint.payload.browseId.startsWith("UC"));
+    const artist_runs = this.flex_columns.at(1)?.title.runs?.filter((run2) => isTextRun(run2) && run2.endpoint && run2.endpoint.payload.browseId.startsWith("UC"));
     if (artist_runs) {
-      this.artists = artist_runs.map((run) => ({
-        name: run.text,
-        channel_id: isTextRun(run) ? run.endpoint?.payload?.browseId : void 0,
-        endpoint: isTextRun(run) ? run.endpoint : void 0
+      this.artists = artist_runs.map((run2) => ({
+        name: run2.text,
+        channel_id: isTextRun(run2) ? run2.endpoint?.payload?.browseId : void 0,
+        endpoint: isTextRun(run2) ? run2.endpoint : void 0
       }));
     }
   }
   #parseVideo(playlist_item_data) {
     this.id = playlist_item_data.video_id;
     this.title = this.flex_columns[0].title.toString();
-    this.views = this.flex_columns.at(1)?.title.runs?.find((run) => run.text.match(/(.*?) views/))?.toString();
-    const author_runs = this.flex_columns.at(1)?.title.runs?.filter((run) => isTextRun(run) && run.endpoint && run.endpoint.payload.browseId.startsWith("UC"));
+    this.views = this.flex_columns.at(1)?.title.runs?.find((run2) => run2.text.match(/(.*?) views/))?.toString();
+    const author_runs = this.flex_columns.at(1)?.title.runs?.filter((run2) => isTextRun(run2) && run2.endpoint && run2.endpoint.payload.browseId.startsWith("UC"));
     if (author_runs) {
-      this.authors = author_runs.map((run) => {
+      this.authors = author_runs.map((run2) => {
         return {
-          name: run.text,
-          channel_id: isTextRun(run) ? run.endpoint?.payload?.browseId : void 0,
-          endpoint: isTextRun(run) ? run.endpoint : void 0
+          name: run2.text,
+          channel_id: isTextRun(run2) ? run2.endpoint?.payload?.browseId : void 0,
+          endpoint: isTextRun(run2) ? run2.endpoint : void 0
         };
       });
     }
@@ -24205,12 +24205,12 @@ var MusicResponsiveListItem = class extends YTNode {
     this.id = this.endpoint?.payload?.browseId;
     this.name = this.flex_columns[0].title.toString();
     this.subtitle = this.flex_columns.at(1)?.title;
-    this.subscribers = this.subtitle?.runs?.find((run) => /^(\d*\.)?\d+[M|K]? subscribers?$/i.test(run.text))?.text || "";
+    this.subscribers = this.subtitle?.runs?.find((run2) => /^(\d*\.)?\d+[M|K]? subscribers?$/i.test(run2.text))?.text || "";
   }
   #parseLibraryArtist() {
     this.name = this.flex_columns[0].title.toString();
     this.subtitle = this.flex_columns.at(1)?.title;
-    this.song_count = this.subtitle?.runs?.find((run) => /^\d+(,\d+)? songs?$/i.test(run.text))?.text || "";
+    this.song_count = this.subtitle?.runs?.find((run2) => /^\d+(,\d+)? songs?$/i.test(run2.text))?.text || "";
   }
   #parseNonMusicTrack(playlist_item_data) {
     this.id = playlist_item_data.video_id || this.endpoint?.payload?.videoId;
@@ -24223,7 +24223,7 @@ var MusicResponsiveListItem = class extends YTNode {
   #parseAlbum() {
     this.id = this.endpoint?.payload?.browseId;
     this.title = this.flex_columns[0].title.toString();
-    const author_run = this.flex_columns.at(1)?.title.runs?.find((run) => isTextRun(run) && run.endpoint && run.endpoint.payload.browseId.startsWith("UC"));
+    const author_run = this.flex_columns.at(1)?.title.runs?.find((run2) => isTextRun(run2) && run2.endpoint && run2.endpoint.payload.browseId.startsWith("UC"));
     if (author_run && isTextRun(author_run)) {
       this.author = {
         name: author_run.text,
@@ -24231,14 +24231,14 @@ var MusicResponsiveListItem = class extends YTNode {
         endpoint: author_run.endpoint
       };
     }
-    this.year = this.flex_columns.at(1)?.title.runs?.find((run) => /^[12][0-9]{3}$/.test(run.text))?.text;
+    this.year = this.flex_columns.at(1)?.title.runs?.find((run2) => /^[12][0-9]{3}$/.test(run2.text))?.text;
   }
   #parsePlaylist() {
     this.id = this.endpoint?.payload?.browseId;
     this.title = this.flex_columns[0].title.toString();
-    const item_count_run = this.flex_columns.at(1)?.title.runs?.find((run) => run.text.match(/\d+ (song|songs)/));
+    const item_count_run = this.flex_columns.at(1)?.title.runs?.find((run2) => run2.text.match(/\d+ (song|songs)/));
     this.item_count = item_count_run ? item_count_run.text : void 0;
-    const author_run = this.flex_columns.at(1)?.title.runs?.find((run) => isTextRun(run) && run.endpoint && run.endpoint.payload.browseId.startsWith("UC"));
+    const author_run = this.flex_columns.at(1)?.title.runs?.find((run2) => isTextRun(run2) && run2.endpoint && run2.endpoint.payload.browseId.startsWith("UC"));
     if (author_run && isTextRun(author_run)) {
       this.author = {
         name: author_run.text,
@@ -24305,12 +24305,12 @@ var MusicTwoRowItem = class extends YTNode {
         break;
     }
     if (this.item_type == "artist") {
-      this.subscribers = this.subtitle.runs?.find((run) => /^(\d*\.)?\d+[M|K]? subscribers?$/i.test(run.text))?.text || "";
+      this.subscribers = this.subtitle.runs?.find((run2) => /^(\d*\.)?\d+[M|K]? subscribers?$/i.test(run2.text))?.text || "";
     } else if (this.item_type == "playlist") {
-      const item_count_run = this.subtitle.runs?.find((run) => run.text.match(/\d+ songs|song/));
+      const item_count_run = this.subtitle.runs?.find((run2) => run2.text.match(/\d+ songs|song/));
       this.item_count = item_count_run ? item_count_run.text : null;
     } else if (this.item_type == "album") {
-      const artists = this.subtitle.runs?.filter((run) => run.endpoint?.payload?.browseId.startsWith("UC"));
+      const artists = this.subtitle.runs?.filter((run2) => run2.endpoint?.payload?.browseId.startsWith("UC"));
       if (artists) {
         this.artists = artists.map((artist) => ({
           name: artist.text,
@@ -24322,8 +24322,8 @@ var MusicTwoRowItem = class extends YTNode {
       if (isNaN(Number(this.year)))
         delete this.year;
     } else if (this.item_type == "video") {
-      this.views = this?.subtitle.runs?.find((run) => run?.text.match(/(.*?) views/))?.text || "N/A";
-      const author = this.subtitle.runs?.find((run) => run.endpoint?.payload?.browseId?.startsWith("UC"));
+      this.views = this?.subtitle.runs?.find((run2) => run2?.text.match(/(.*?) views/))?.text || "N/A";
+      const author = this.subtitle.runs?.find((run2) => run2.endpoint?.payload?.browseId?.startsWith("UC"));
       if (author) {
         this.author = {
           name: author?.text,
@@ -24332,7 +24332,7 @@ var MusicTwoRowItem = class extends YTNode {
         };
       }
     } else if (this.item_type == "song") {
-      const artists = this.subtitle.runs?.filter((run) => run.endpoint?.payload?.browseId.startsWith("UC"));
+      const artists = this.subtitle.runs?.filter((run2) => run2.endpoint?.payload?.browseId.startsWith("UC"));
       if (artists) {
         this.artists = artists.map((artist) => ({
           name: artist?.text,
@@ -24403,12 +24403,12 @@ var MusicDetailHeader = class extends YTNode {
     this.description = new Text2(data.description);
     this.subtitle = new Text2(data.subtitle);
     this.second_subtitle = new Text2(data.secondSubtitle);
-    this.year = this.subtitle.runs?.find((run) => /^[12][0-9]{3}$/.test(run.text))?.text || "";
+    this.year = this.subtitle.runs?.find((run2) => /^[12][0-9]{3}$/.test(run2.text))?.text || "";
     this.song_count = this.second_subtitle.runs?.[0]?.text || "";
     this.total_duration = this.second_subtitle.runs?.[2]?.text || "";
     this.thumbnails = Thumbnail.fromResponse(data.thumbnail.croppedSquareThumbnailRenderer.thumbnail);
     this.badges = parser_exports.parseArray(data.subtitleBadges);
-    const author = this.subtitle.runs?.find((run) => run?.endpoint?.payload?.browseId.startsWith("UC"));
+    const author = this.subtitle.runs?.find((run2) => run2?.endpoint?.payload?.browseId.startsWith("UC"));
     if (author) {
       this.author = {
         name: author.text,
@@ -24605,8 +24605,8 @@ var PlaylistPanelVideo = class extends YTNode {
       text: new Text2(data.lengthText).toString(),
       seconds: timeToSeconds(new Text2(data.lengthText).toString())
     };
-    const album = new Text2(data.longBylineText).runs?.find((run) => run.endpoint?.payload?.browseId?.startsWith("MPR"));
-    const artists = new Text2(data.longBylineText).runs?.filter((run) => run.endpoint?.payload?.browseId?.startsWith("UC"));
+    const album = new Text2(data.longBylineText).runs?.find((run2) => run2.endpoint?.payload?.browseId?.startsWith("MPR"));
+    const artists = new Text2(data.longBylineText).runs?.filter((run2) => run2.endpoint?.payload?.browseId?.startsWith("UC"));
     this.author = new Text2(data.shortBylineText).toString();
     if (album) {
       this.album = {
@@ -29176,6 +29176,30 @@ function applyCommentsMutations(memo, mutations) {
   }
 }
 
+// node_modules/youtubei.js/dist/src/parser/youtube/index.js
+var youtube_exports = {};
+__export(youtube_exports, {
+  AccountInfo: () => AccountInfo,
+  Channel: () => Channel2,
+  ChannelListContinuation: () => ChannelListContinuation,
+  Comments: () => Comments,
+  FilteredChannelList: () => FilteredChannelList,
+  Guide: () => Guide,
+  HashtagFeed: () => HashtagFeed,
+  History: () => History,
+  HomeFeed: () => HomeFeed,
+  ItemMenu: () => ItemMenu,
+  Library: () => Library,
+  LiveChat: () => LiveChat2,
+  NotificationsMenu: () => NotificationsMenu,
+  Playlist: () => Playlist2,
+  Search: () => Search,
+  Settings: () => Settings,
+  SmoothedQueue: () => SmoothedQueue,
+  TranscriptInfo: () => TranscriptInfo,
+  VideoInfo: () => VideoInfo
+});
+
 // node_modules/youtubei.js/dist/src/parser/youtube/AccountInfo.js
 var AccountInfo = class {
   #page;
@@ -29752,8 +29776,8 @@ var Channel2 = class _Channel extends TabbedFeed {
     }
     if (!endpoint)
       throw new InnertubeError("Could not find endpoint for the specified filter");
-    const page = await endpoint.call(this.actions, { parse: true });
-    let filteredChannelList = new FilteredChannelList(this.actions, page, true);
+    const page2 = await endpoint.call(this.actions, { parse: true });
+    let filteredChannelList = new FilteredChannelList(this.actions, page2, true);
     if (secondaryFilter) {
       filteredChannelList = await filteredChannelList.applyFilter(primaryFilter, secondaryFilter);
     }
@@ -29772,8 +29796,8 @@ var Channel2 = class _Channel extends TabbedFeed {
       throw new InnertubeError(`Sort filter '${sortFilter}' not found`, { available_sort_filters: this.sort_filters });
     if (target_sort.selected)
       return this;
-    const page = await target_sort.endpoint.call(this.actions, { parse: true });
-    return new _Channel(this.actions, page, true);
+    const page2 = await target_sort.endpoint.call(this.actions, { parse: true });
+    return new _Channel(this.actions, page2, true);
   }
   /**
    * Applies given content type filter to the list. Use {@link content_type_filters} to get available filters.
@@ -29788,8 +29812,8 @@ var Channel2 = class _Channel extends TabbedFeed {
       throw new InnertubeError(`Sub menu item '${content_type_filter}' not found`, { available_filters: this.content_type_filters });
     if (item.selected)
       return this;
-    const page = await item.endpoint.call(this.actions, { parse: true });
-    return new _Channel(this.actions, page, true);
+    const page2 = await item.endpoint.call(this.actions, { parse: true });
+    return new _Channel(this.actions, page2, true);
   }
   /**
    * Returns the InnerTube renderer nodes representing filters.
@@ -29932,8 +29956,8 @@ var Channel2 = class _Channel extends TabbedFeed {
     const tab = this.memo.getType(ExpandableTab)?.[0];
     if (!tab)
       throw new InnertubeError("Search tab not found", this);
-    const page = await tab.endpoint.call(this.actions, { query, parse: true });
-    return new _Channel(this.actions, page, true);
+    const page2 = await tab.endpoint.call(this.actions, { query, parse: true });
+    return new _Channel(this.actions, page2, true);
   }
   get has_home() {
     return this.hasTabWithURL("featured");
@@ -29972,10 +29996,10 @@ var Channel2 = class _Channel extends TabbedFeed {
     return this.memo.getType(ExpandableTab)?.length > 0;
   }
   async getContinuation() {
-    const page = await super.getContinuationData();
-    if (!page)
+    const page2 = await super.getContinuationData();
+    if (!page2)
       throw new InnertubeError("Could not get continuation data");
-    return new ChannelListContinuation(this.actions, page, true);
+    return new ChannelListContinuation(this.actions, page2, true);
   }
 };
 var ChannelListContinuation = class _ChannelListContinuation extends Feed {
@@ -29985,10 +30009,10 @@ var ChannelListContinuation = class _ChannelListContinuation extends Feed {
     this.contents = this.page.on_response_received_actions?.[0] || this.page.on_response_received_endpoints?.[0];
   }
   async getContinuation() {
-    const page = await super.getContinuationData();
-    if (!page)
+    const page2 = await super.getContinuationData();
+    if (!page2)
       throw new InnertubeError("Could not get continuation data");
-    return new _ChannelListContinuation(this.actions, page, true);
+    return new _ChannelListContinuation(this.actions, page2, true);
   }
 };
 var FilteredChannelList = class _FilteredChannelList extends FilterableFeed {
@@ -30025,22 +30049,22 @@ var FilteredChannelList = class _FilteredChannelList extends FilterableFeed {
     return new _FilteredChannelList(this.actions, feed.page, true);
   }
   async getContinuation() {
-    const page = await super.getContinuationData();
-    if (!page?.on_response_received_actions_memo)
-      throw new InnertubeError("Unexpected continuation data", page);
+    const page2 = await super.getContinuationData();
+    if (!page2?.on_response_received_actions_memo)
+      throw new InnertubeError("Unexpected continuation data", page2);
     if (this.memo.has("FeedFilterChipBar")) {
-      page.on_response_received_actions_memo.set("FeedFilterChipBar", this.memo.getType(FeedFilterChipBar));
+      page2.on_response_received_actions_memo.set("FeedFilterChipBar", this.memo.getType(FeedFilterChipBar));
     }
     if (this.memo.has("ChipCloudChip")) {
-      page.on_response_received_actions_memo.set("ChipCloudChip", this.memo.getType(ChipCloudChip));
+      page2.on_response_received_actions_memo.set("ChipCloudChip", this.memo.getType(ChipCloudChip));
     }
     if (this.memo.has("ChipBarView")) {
-      page.on_response_received_actions_memo.set("ChipBarView", this.memo.getType(ChipBarView));
+      page2.on_response_received_actions_memo.set("ChipBarView", this.memo.getType(ChipBarView));
     }
     if (this.memo.has("ChipView")) {
-      page.on_response_received_actions_memo.set("ChipView", this.memo.getType(ChipView));
+      page2.on_response_received_actions_memo.set("ChipView", this.memo.getType(ChipView));
     }
-    return new _FilteredChannelList(this.actions, page, true);
+    return new _FilteredChannelList(this.actions, page2, true);
   }
 };
 
@@ -30111,12 +30135,12 @@ var Comments = class _Comments {
     if (!this.#continuation)
       throw new InnertubeError("No continuation item found");
     const data = await this.#continuation.endpoint.call(this.#actions, { parse: true });
-    const page = Object.assign({}, this.#page);
-    if (!page.on_response_received_endpoints || !data.on_response_received_endpoints)
+    const page2 = Object.assign({}, this.#page);
+    if (!page2.on_response_received_endpoints || !data.on_response_received_endpoints)
       throw new InnertubeError("Invalid reponse format, missing on_response_received_endpoints");
-    page.on_response_received_endpoints.pop();
-    page.on_response_received_endpoints.push(data.on_response_received_endpoints[0]);
-    return new _Comments(this.#actions, page, true);
+    page2.on_response_received_endpoints.pop();
+    page2.on_response_received_endpoints.push(data.on_response_received_endpoints[0]);
+    return new _Comments(this.#actions, page2, true);
   }
   get has_continuation() {
     return !!this.#continuation;
@@ -30438,10 +30462,10 @@ var Playlist2 = class _Playlist extends Feed {
     return await playlist_contents_continuation.endpoint.call(this.actions, { parse: true });
   }
   async getContinuation() {
-    const page = await this.getContinuationData();
-    if (!page)
+    const page2 = await this.getContinuationData();
+    if (!page2)
       throw new InnertubeError("Could not get continuation data");
-    return new _Playlist(this.actions, page, true);
+    return new _Playlist(this.actions, page2, true);
   }
   #getStat(index, primary_info) {
     if (!primary_info || !primary_info.stats)
@@ -30473,15 +30497,15 @@ var Library = class extends Feed {
     const button = shelf.menu.as(Menu).top_level_buttons.firstOfType(Button);
     if (!button)
       throw new InnertubeError("Did not find target button.");
-    const page = await button.as(Button).endpoint.call(this.actions, { parse: true });
+    const page2 = await button.as(Button).endpoint.call(this.actions, { parse: true });
     switch (shelf.icon_type) {
       case "LIKE":
       case "WATCH_LATER":
-        return new Playlist2(this.actions, page, true);
+        return new Playlist2(this.actions, page2, true);
       case "WATCH_HISTORY":
-        return new History(this.actions, page, true);
+        return new History(this.actions, page2, true);
       case "CONTENT_CUT":
-        return new Feed(this.actions, page, true);
+        return new Feed(this.actions, page2, true);
       default:
         throw new InnertubeError("Target shelf not implemented.");
     }
@@ -30906,8 +30930,8 @@ var Search = class _Search extends Feed {
     }
     if (!endpoint)
       throw new InnertubeError("Could not find endpoint for the specified filter");
-    const page = await endpoint.call(this.actions, { parse: true });
-    return new _Search(this.actions, page, true);
+    const page2 = await endpoint.call(this.actions, { parse: true });
+    return new _Search(this.actions, page2, true);
   }
   /**
    * Returns a list of available refinement filters. Use {@link Search.applyRefinement} to apply a filter.
@@ -31455,8 +31479,8 @@ var Artist = class {
       throw new InnertubeError("Could not find target shelf (Top songs).");
     if (!shelf.endpoint)
       throw new InnertubeError("Target shelf (Top songs) did not have an endpoint.");
-    const page = await shelf.endpoint.call(this.#actions, { client: "YTMUSIC", parse: true });
-    return page.contents_memo?.getType(MusicPlaylistShelf)?.[0];
+    const page2 = await shelf.endpoint.call(this.#actions, { client: "YTMUSIC", parse: true });
+    return page2.contents_memo?.getType(MusicPlaylistShelf)?.[0];
   }
   get page() {
     return this.#page;
@@ -31622,11 +31646,11 @@ var Library2 = class _Library {
   async getContinuation() {
     if (!this.#continuation)
       throw new InnertubeError("No continuation available");
-    const page = await this.#actions.execute("/browse", {
+    const page2 = await this.#actions.execute("/browse", {
       client: "YTMUSIC",
       continuation: this.#continuation
     });
-    return new LibraryContinuation(page, this.#actions);
+    return new LibraryContinuation(page2, this.#actions);
   }
   get has_continuation() {
     return !!this.#continuation;
@@ -31761,12 +31785,12 @@ var Playlist3 = class _Playlist {
     const target_section_list = this.#page.contents_memo?.getType(SectionList).find((section_list) => section_list.continuation);
     const continuation = this.#suggestions_continuation || target_section_list?.continuation;
     if (continuation) {
-      const page = await this.#actions.execute("/browse", {
+      const page2 = await this.#actions.execute("/browse", {
         client: "YTMUSIC",
         continuation,
         parse: true
       });
-      const section_list = page.continuation_contents?.as(SectionListContinuation);
+      const section_list = page2.continuation_contents?.as(SectionListContinuation);
       const sections = section_list?.contents?.as(MusicCarouselShelf, MusicShelf);
       const suggestions = sections?.find((section) => section.is(MusicShelf))?.as(MusicShelf);
       return {
@@ -31979,12 +32003,12 @@ var TrackInfo = class extends MediaInfo {
       throw new InnertubeError(`Tab "${title_or_page_type}" not found`, { available_tabs: this.available_tabs });
     if (target_tab.content)
       return target_tab.content;
-    const page = await target_tab.endpoint.call(this.actions, { client: "YTMUSIC", parse: true });
-    if (page.contents?.item().type === "Message")
-      return page.contents.item().as(Message);
-    if (!page.contents)
-      throw new InnertubeError("Page contents was empty", page);
-    return page.contents.item().as(SectionList).contents;
+    const page2 = await target_tab.endpoint.call(this.actions, { client: "YTMUSIC", parse: true });
+    if (page2.contents?.item().type === "Message")
+      return page2.contents.item().as(Message);
+    if (!page2.contents)
+      throw new InnertubeError("Page contents was empty", page2);
+    return page2.contents.item().as(SectionList).contents;
   }
   /**
    * Retrieves up next.
@@ -31998,14 +32022,14 @@ var TrackInfo = class extends MediaInfo {
       const automix_preview_video = playlist_panel.contents.firstOfType(AutomixPreviewVideo);
       if (!automix_preview_video)
         throw new InnertubeError("Automix item not found");
-      const page = await automix_preview_video.playlist_video?.endpoint.call(this.actions, {
+      const page2 = await automix_preview_video.playlist_video?.endpoint.call(this.actions, {
         videoId: this.basic_info.id,
         client: "YTMUSIC",
         parse: true
       });
-      if (!page || !page.contents_memo)
+      if (!page2 || !page2.contents_memo)
         throw new InnertubeError("Could not fetch automix");
-      return page.contents_memo.getType(PlaylistPanel)?.[0];
+      return page2.contents_memo.getType(PlaylistPanel)?.[0];
     }
     return playlist_panel;
   }
@@ -32107,10 +32131,10 @@ var HomeFeed3 = class _HomeFeed extends Feed {
     }
     if (!target_tab)
       throw new InnertubeError(`Tab "${tab}" not found`);
-    const page = await target_tab.endpoint.call(this.actions, { client: "YTKIDS", parse: true });
-    page.header = this.page.header;
-    page.header_memo = this.page.header_memo;
-    return new _HomeFeed(this.actions, page, true);
+    const page2 = await target_tab.endpoint.call(this.actions, { client: "YTKIDS", parse: true });
+    page2.header = this.page.header;
+    page2.header_memo = this.page.header_memo;
+    return new _HomeFeed(this.actions, page2, true);
   }
   get categories() {
     return this.header?.category_tabs.map((tab) => tab.title.toString()) || [];
@@ -32460,8 +32484,8 @@ function base64ToU8(base64) {
   const padded_base64 = standard_base64.padEnd(standard_base64.length + (4 - standard_base64.length % 4) % 4, "=");
   return new Uint8Array(atob(padded_base64).split("").map((char) => char.charCodeAt(0)));
 }
-function isTextRun(run) {
-  return !("emoji" in run);
+function isTextRun(run2) {
+  return !("emoji" in run2);
 }
 function getCookie(cookies, name, matchWholeName = false) {
   const regex = matchWholeName ? `(^|\\s?)\\b${name}\\b=([^;]+)` : `(^|s?)${name}=([^;]+)`;
@@ -33642,14 +33666,14 @@ var Music = class {
       const automix_preview_video = playlist_panel.contents.firstOfType(AutomixPreviewVideo);
       if (!automix_preview_video)
         throw new InnertubeError("Automix item not found");
-      const page = await automix_preview_video.playlist_video?.endpoint.call(this.#actions, {
+      const page2 = await automix_preview_video.playlist_video?.endpoint.call(this.#actions, {
         videoId: video_id,
         client: "YTMUSIC",
         parse: true
       });
-      if (!page || !page.contents_memo)
+      if (!page2 || !page2.contents_memo)
         throw new InnertubeError("Could not fetch automix");
-      return page.contents_memo.getType(PlaylistPanel)[0];
+      return page2.contents_memo.getType(PlaylistPanel)[0];
     }
     return playlist_panel;
   }
@@ -33661,10 +33685,10 @@ var Music = class {
     const tab = tabs?.find((tab2) => tab2.endpoint.payload.browseEndpointContextSupportedConfigs?.browseEndpointContextMusicConfig?.pageType === "MUSIC_PAGE_TYPE_TRACK_RELATED");
     if (!tab)
       throw new InnertubeError("Could not find target tab.");
-    const page = await tab.endpoint.call(this.#actions, { client: "YTMUSIC", parse: true });
-    if (!page.contents)
-      throw new InnertubeError("Unexpected response", page);
-    return page.contents.item().as(SectionList, Message);
+    const page2 = await tab.endpoint.call(this.#actions, { client: "YTMUSIC", parse: true });
+    if (!page2.contents)
+      throw new InnertubeError("Unexpected response", page2);
+    return page2.contents.item().as(SectionList, Message);
   }
   async getLyrics(video_id) {
     throwIfMissing({ video_id });
@@ -33674,12 +33698,12 @@ var Music = class {
     const tab = tabs?.find((tab2) => tab2.endpoint.payload.browseEndpointContextSupportedConfigs?.browseEndpointContextMusicConfig?.pageType === "MUSIC_PAGE_TYPE_TRACK_LYRICS");
     if (!tab)
       throw new InnertubeError("Could not find target tab.");
-    const page = await tab.endpoint.call(this.#actions, { client: "YTMUSIC", parse: true });
-    if (!page.contents)
-      throw new InnertubeError("Unexpected response", page);
-    if (page.contents.item().type === "Message")
-      throw new InnertubeError(page.contents.item().as(Message).text.toString(), video_id);
-    const section_list = page.contents.item().as(SectionList).contents;
+    const page2 = await tab.endpoint.call(this.#actions, { client: "YTMUSIC", parse: true });
+    if (!page2.contents)
+      throw new InnertubeError("Unexpected response", page2);
+    if (page2.contents.item().type === "Message")
+      throw new InnertubeError(page2.contents.item().as(Message).text.toString(), video_id);
+    const section_list = page2.contents.item().as(SectionList).contents;
     return section_list.firstOfType(MusicDescriptionShelf);
   }
   async getRecap() {
@@ -39130,6 +39154,7 @@ var RequestError = class extends Error {
 };
 var OldNodeError = class extends Error {
 };
+var FIELDS = { search: "query", search_more: "token", suggest: "query" };
 function parseRequest(text2) {
   let req;
   try {
@@ -39138,24 +39163,49 @@ function parseRequest(text2) {
     throw new RequestError("la petici\xF3n no es JSON");
   }
   if (req?.v !== 1) throw new RequestError("versi\xF3n de petici\xF3n no admitida");
-  if (req.op !== "search") throw new RequestError("operaci\xF3n desconocida");
-  if (typeof req.query !== "string" || !req.query.trim()) {
-    throw new RequestError("falta el texto de b\xFAsqueda");
+  const field = Object.hasOwn(FIELDS, req.op) ? FIELDS[req.op] : null;
+  if (!field) throw new RequestError("operaci\xF3n desconocida");
+  if (typeof req[field] !== "string" || !req[field].trim()) {
+    throw new RequestError(`falta ${field}`);
   }
   return req;
 }
 
 // src/main.mjs
 console.log = console.info = console.debug = console.error;
-async function search({ query }) {
-  const yt = await Innertube.create({ retrieve_player: false, lang: "en" });
-  const result = await yt.search(query, { type: "video" });
-  return { videos: [...result.videos].map(mapVideo).filter(Boolean) };
+var operations = {
+  async search(yt, { query }) {
+    return page(await yt.search(query, { type: "video" }));
+  },
+  async search_more(yt, { token }) {
+    const response = await yt.actions.execute("/search", { continuation: token });
+    return page(new youtube_exports.Search(yt.actions, response));
+  },
+  async suggest(yt, { query }) {
+    return { suggestions: await yt.getSearchSuggestions(query) };
+  }
+};
+function page(result) {
+  const more = result.memo.getType(nodes_exports.ContinuationItem).at(-1);
+  return {
+    videos: [...result.videos].map(mapVideo).filter(Boolean),
+    next: more?.endpoint?.payload?.token ?? null
+  };
+}
+async function run(request) {
+  const yt = await Innertube.create({
+    // Los streams los obtiene yt-dlp, y la configuración remota no hace falta:
+    // sin ambas cosas cada consulta tarda alrededor de un segundo menos.
+    retrieve_player: false,
+    retrieve_innertube_config: false,
+    lang: "en"
+  });
+  return operations[request.op](yt, request);
 }
 var reply;
 try {
   if (parseInt(process.versions.node) < 22) throw new OldNodeError(process.versions.node);
-  reply = { ok: true, ...await search(parseRequest(await text(process.stdin))) };
+  reply = { ok: true, ...await run(parseRequest(await text(process.stdin))) };
 } catch (e) {
   console.error(e);
   reply = { ok: false, error: { kind: errorKind(e), message: String(e?.message ?? e).slice(0, 300) } };

@@ -23,6 +23,20 @@ test('busca vídeos', () => {
   assert.ok(r.videos.filter((v) => v.duration_s && v.channel_name && v.thumbnail).length >= r.videos.length / 2);
 });
 
+test('sigue con la página siguiente en otro proceso', () => {
+  const first = ask({ v: 1, op: 'search', query: 'rust programming' });
+  const second = ask({ v: 1, op: 'search_more', token: first.next });
+  assert.equal(second.ok, true, JSON.stringify(second));
+  assert.ok(second.videos.length >= 10 && second.next);
+  const seen = new Set(first.videos.map((v) => v.id));
+  assert.ok(second.videos.some((v) => !seen.has(v.id)));
+});
+
+test('sugiere búsquedas', () => {
+  const r = ask({ v: 1, op: 'suggest', query: 'canci' });
+  assert.ok(r.suggestions.length > 3 && r.suggestions.every((s) => typeof s === 'string'), JSON.stringify(r));
+});
+
 test('sin resultados no es un error', () => {
   const r = ask({ v: 1, op: 'search', query: 'zxqwvkjhgfdpoiu98217364zzqqxx"kjhkjh"' });
   assert.equal(r.ok, true, JSON.stringify(r));

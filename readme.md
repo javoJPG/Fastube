@@ -20,9 +20,9 @@ Aplicación de escritorio para Windows 11, *local-first* y de uso personal. Sin 
 
 | Objetivo | Meta | Cómo se mide |
 | :--- | :--- | :--- |
-| RAM de `fastube.exe` en reposo | `< 80 MB` (**por medir**) | Administrador de tareas, compilación *release*. No incluye `mpv` ni Node, que son otros procesos |
+| RAM de `fastube.exe` en reposo | `< 80 MB` (medido: unos 9 MB) | Administrador de tareas, compilación *release*. No incluye `mpv` ni Node, que son otros procesos |
 | RAM de Node al consultar | Unos 85–95 MB durante 1–1,5 s (medido); 0 en reposo | El proceso se cierra al responder |
-| RAM tras cargar 100 resultados | `< 150 MB` (**por medir**) | Igual, después de recorrer toda la lista |
+| RAM tras cargar 100 resultados | `< 150 MB` (medido: 46 MB) | Igual, después de recorrer toda la lista |
 | Fluidez | Sin tirones al desplazarse; la UI nunca espera a la red ni al disco | Prueba manual con 100 tarjetas |
 | CPU en reposo | Cercana a 0 % | Administrador de tareas |
 
@@ -35,7 +35,19 @@ Aplicación de escritorio para Windows 11, *local-first* y de uso personal. Sin 
 | `wgpu` | 84,6 MB, por encima de la meta | 453 ms |
 | `tiny-skia` (elegido) | 8,2 MB | 0 ms |
 
-`tiny-skia` dibuja con la CPU. Falta comprobar en la fase 2 que se desplaza con fluidez con miniaturas.
+`tiny-skia` dibuja con la CPU. Al desplazar 114 tarjetas con miniaturas:
+
+| Variante | ms por fotograma (mediana) |
+| :--- | :--- |
+| Sin ajustes | 49 |
+| Repintando la ventana de una vez | 19 |
+| Además, escalado rápido mientras se mueve (elegido) | 12,6 |
+
+El primer ajuste está explicado en `ui/theme.rs` (`page`). Para repetir la medición:
+
+```powershell
+cargo run --release --features medir -- medir
+```
 
 ---
 
@@ -142,6 +154,8 @@ Se descartó `rustypipe`: su última versión es de abril de 2025 y los 90 víde
 ```
 
 ```json
+{"ok":true,"videos":[],"next":"..."}
+{"ok":true,"suggestions":["rust programming"]}
 {"ok":true,"id":"UCsBjURrPoezykLs9EqgamOA","videos":[],"next":null}
 {"ok":false,"id":"UCsBjURrPoezykLs9EqgamOA","error":{"kind":"network","message":"..."}}
 ```
@@ -152,7 +166,7 @@ Se descartó `rustypipe`: su última versión es de abril de 2025 y los 90 víde
 
 * Tiempo máximo de 15 s por consulta. Al vencer, o si el usuario lanza otra búsqueda, se mata el proceso.
 * Las novedades de varios canales van en **un solo proceso**, con 4 canales a la vez, para no abrir un Node por canal.
-* `Innertube.create` usa `retrieve_player: false`: los streams los obtiene `yt-dlp`.
+* `Innertube.create` usa `retrieve_player: false`, porque los streams los obtiene `yt-dlp`, y `retrieve_innertube_config: false`, que ahorra cerca de 1 s sin perder región ni idioma.
 * El idioma se fija en inglés (`lang: "en"`) para interpretar siempre igual textos como `6d ago`. La interfaz los traduce.
 * YouTube solo da fechas relativas. Se convierten a una fecha aproximada, suficiente para ordenar las novedades.
 * YouTube.js a veces avisa de elementos que no reconoce y aun así responde bien. Un aviso no es un error.
@@ -178,11 +192,11 @@ Fastube/
 │   ├── test/                # Pruebas unitarias y de red
 │   └── dist/extractor.mjs   # Empaquetado; se guarda en el repositorio
 ├── assets/
-│   ├── icon.ico
-│   └── placeholder.png
+│   └── icon.ico
 └── src/
     ├── main.rs              # Ventana y arranque de iced
     ├── app.rs               # State, Message, update, view, subscription
+    ├── app/medir.rs         # Medición de fluidez y RAM (feature `medir`)
     ├── models.rs            # Video, Channel, Config (sin formatos de YouTube.js)
     ├── error.rs             # Errores con mensaje legible para el usuario
     ├── services/
@@ -198,6 +212,7 @@ Fastube/
         ├── mod.rs
         ├── theme.rs
         ├── sidebar.rs
+        ├── suggestions.rs
         ├── video_card.rs
         └── player_bar.rs    # Título actual, pausa, calidad y cola
 ```
@@ -215,7 +230,10 @@ Los archivos se crean en la fase que los necesita, no todos al principio.
 
 **Miniaturas**
 * Se descargan como máximo 6 a la vez y se reducen al tamaño de la tarjeta.
-* Memoria: LRU de 100 imágenes. Disco: máximo 200 MB; se borran las más antiguas.
+* Solo se cargan las de las tarjetas a la vista o cercanas; si salen de la vista, se cancelan.
+* Memoria: LRU de 100 imágenes. Disco: máximo 200 MB; al arrancar se borran las más antiguas.
+* Solo se aceptan de `ytimg.com` por HTTPS y de hasta 2 MB.
+* Las tarjetas no usan `clip`: cada recorte es una capa más que `tiny-skia` repasa.
 
 **Reproductor**
 * `mpv` se abre en su propia ventana; Fastube la controla con `--input-ipc-server=\\.\pipe\fastube-<pid>`.
@@ -262,11 +280,13 @@ Cada fase termina con la aplicación funcionando. No se empieza la siguiente sin
 **Comprobado el 2026-12-29:** resultados en 1–2 s, reproducción unos 14 s después del clic y 9,5 MB de RAM con 20 resultados en texto.
 
 ### Fase 2: Tarjetas y miniaturas
-- [ ] `video_card.rs`, `theme.rs` y `thumbnails.rs` con caché.
-- [ ] Operación `search_more` y botón «Cargar más».
-- [ ] Operación `suggest` y sugerencias al escribir, con una pausa de 300 ms antes de consultar.
+- [x] `video_card.rs`, `theme.rs` y `thumbnails.rs` con caché.
+- [x] Operación `search_more` y botón «Cargar más».
+- [x] Operación `suggest` y sugerencias al escribir, con una pausa de 300 ms antes de consultar.
 
 **Hecho cuando:** 100 resultados se recorren sin tirones y se cumple la meta de RAM. Si `tiny-skia` no va fluido con miniaturas, se vuelve a `wgpu` y se revisa la meta.
+
+**Comprobado el 2026-12-29:** 114 vídeos, 12,6 ms por fotograma en movimiento (unos 79 FPS) y 46 MB de RAM.
 
 ### Fase 3: Datos locales
 - [ ] `repository.rs`, historial, favoritos y barra lateral.

@@ -32,6 +32,9 @@ export function errorKind(e) {
 export class RequestError extends Error {}
 export class OldNodeError extends Error {}
 
+/** Dato obligatorio de cada operación. */
+const FIELDS = { search: 'query', search_more: 'token', suggest: 'query' };
+
 export function parseRequest(text) {
   let req;
   try {
@@ -40,9 +43,10 @@ export function parseRequest(text) {
     throw new RequestError('la petición no es JSON');
   }
   if (req?.v !== 1) throw new RequestError('versión de petición no admitida');
-  if (req.op !== 'search') throw new RequestError('operación desconocida');
-  if (typeof req.query !== 'string' || !req.query.trim()) {
-    throw new RequestError('falta el texto de búsqueda');
+  const field = Object.hasOwn(FIELDS, req.op) ? FIELDS[req.op] : null;
+  if (!field) throw new RequestError('operación desconocida');
+  if (typeof req[field] !== 'string' || !req[field].trim()) {
+    throw new RequestError(`falta ${field}`);
   }
   return req;
 }

@@ -4,7 +4,12 @@ mod app;
 mod error;
 mod models;
 mod services;
+mod ui;
 
 fn main() -> iced::Result {
+    #[cfg(feature = "medir")]
+    if std::env::args().any(|arg| arg == "medir") {
+        return app::medir::run();
+    }
     app::run()
 }

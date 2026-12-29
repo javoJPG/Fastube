@@ -5,14 +5,13 @@ use std::process::Stdio;
 use std::time::Duration;
 use std::{fs, io};
 
-use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tokio::time::timeout;
 
-use super::CREATE_NO_WINDOW;
 use super::tools::Tools;
+use super::{CREATE_NO_WINDOW, cache_dir, write_atomic};
 use crate::error::{Error, Tool};
 use crate::models::Video;
 
@@ -22,8 +21,16 @@ const TIMEOUT: Duration = Duration::from_secs(15);
 #[derive(Serialize)]
 struct Request<'a> {
     v: u8,
-    op: &'a str,
-    query: &'a str,
+    #[serde(flatten)]
+    operation: Operation<'a>,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+enum Operation<'a> {
+    Search { query: &'a str },
+    SearchMore { token: &'a str },
+    Suggest { query: &'a str },
 }
 
 #[derive(Deserialize)]
@@ -31,6 +38,9 @@ struct Reply {
     ok: bool,
     #[serde(default)]
     videos: Vec<serde_json::Value>,
+    next: Option<String>,
+    #[serde(default)]
+    suggestions: Vec<String>,
     error: Option<ReplyError>,
 }
 
@@ -40,14 +50,44 @@ struct ReplyError {
     message: String,
 }
 
-/// Si se descarta el futuro, el proceso de Node se cierra con él.
-pub async fn search(query: String) -> Result<Vec<Video>, Error> {
-    let request = serde_json::to_vec(&Request {
-        v: 1,
-        op: "search",
-        query: &query,
-    })
-    .map_err(|e| Error::Extractor(e.to_string()))?;
+/// Una página de resultados.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Page {
+    pub videos: Vec<Video>,
+    /// Lo que hay que pasar a [`search_more`] para seguir; `None` si no hay más.
+    pub next: Option<String>,
+}
+
+// Al descartar cualquiera de estos futuros se cierra su proceso de Node.
+
+pub async fn search(query: String) -> Result<Page, Error> {
+    ask(Operation::Search { query: &query }).await.map(page)
+}
+
+pub async fn search_more(token: String) -> Result<Page, Error> {
+    ask(Operation::SearchMore { token: &token }).await.map(page)
+}
+
+pub async fn suggest(query: String) -> Result<Vec<String>, Error> {
+    let reply = ask(Operation::Suggest { query: &query }).await?;
+    Ok(reply.suggestions)
+}
+
+fn page(reply: Reply) -> Page {
+    Page {
+        // Un vídeo incompleto no debe estropear el resto de la lista.
+        videos: reply
+            .videos
+            .into_iter()
+            .filter_map(|video| serde_json::from_value(video).ok())
+            .collect(),
+        next: reply.next,
+    }
+}
+
+async fn ask(operation: Operation<'_>) -> Result<Reply, Error> {
+    let request = serde_json::to_vec(&Request { v: 1, operation })
+        .map_err(|e| Error::Extractor(e.to_string()))?;
     let output = timeout(TIMEOUT, run_extractor(&request))
         .await
         .map_err(|_| Error::Timeout)??;
@@ -81,16 +121,11 @@ async fn run_extractor(request: &[u8]) -> Result<Vec<u8>, Error> {
     Ok(output.stdout)
 }
 
-fn parse_reply(output: &[u8]) -> Result<Vec<Video>, Error> {
+fn parse_reply(output: &[u8]) -> Result<Reply, Error> {
     let reply: Reply =
         serde_json::from_slice(output).map_err(|e| Error::Extractor(e.to_string()))?;
     if reply.ok {
-        // Un vídeo incompleto no debe estropear el resto de la lista.
-        return Ok(reply
-            .videos
-            .into_iter()
-            .filter_map(|video| serde_json::from_value(video).ok())
-            .collect());
+        return Ok(reply);
     }
     let error = reply.error.unwrap_or(ReplyError {
         kind: String::new(),
@@ -105,21 +140,15 @@ fn parse_reply(output: &[u8]) -> Result<Vec<Video>, Error> {
 }
 
 fn installed_extractor() -> io::Result<PathBuf> {
-    let dirs = ProjectDirs::from("", "", "Fastube")
-        .ok_or_else(|| io::Error::other("no se encuentra la carpeta del usuario"))?;
-    install_extractor(dirs.cache_dir())
+    install_extractor(&cache_dir()?)
 }
 
 /// Copia el extractor incrustado si falta o es distinto.
 fn install_extractor(dir: &Path) -> io::Result<PathBuf> {
     let path = dir.join("extractor.mjs");
-    if fs::read(&path).is_ok_and(|current| current == EXTRACTOR) {
-        return Ok(path);
+    if !fs::read(&path).is_ok_and(|current| current == EXTRACTOR) {
+        write_atomic(&path, EXTRACTOR)?;
     }
-    fs::create_dir_all(dir)?;
-    let temporary = dir.join(format!("extractor.{}.tmp", std::process::id()));
-    fs::write(&temporary, EXTRACTOR)?;
-    fs::rename(&temporary, &path)?;
     Ok(path)
 }
 
@@ -129,15 +158,17 @@ mod tests {
 
     #[test]
     fn lee_videos_y_descarta_los_danados() {
-        let videos = parse_reply(
+        let reply = parse_reply(
             br#"{"ok":true,"videos":[
                 {"id":"5C_HPTJg5ek","title":"Rust","channel_name":"Fireship","duration_s":149,"nuevo":1},
                 {"id":"-abcdefghi_","title":"Directo","channel_name":null,"duration_s":null},
                 {"id":"../malo","title":"x"},
                 {"title":"sin id"}
-            ]}"#,
+            ],"next":"abc"}"#,
         )
         .unwrap();
+        let Page { videos, next } = page(reply);
+        assert_eq!(next.as_deref(), Some("abc"));
         assert_eq!(videos.len(), 2);
         assert_eq!(videos[0].duration_s, Some(149));
         assert_eq!(videos[1].channel_name, None);
@@ -147,7 +178,7 @@ mod tests {
     fn traduce_los_errores() {
         let error = |kind: &str| {
             let json = format!(r#"{{"ok":false,"error":{{"kind":"{kind}","message":"m"}}}}"#);
-            parse_reply(json.as_bytes()).unwrap_err()
+            parse_reply(json.as_bytes()).err().unwrap()
         };
         assert_eq!(error("network"), Error::Network);
         assert_eq!(error("blocked"), Error::Blocked);
@@ -168,10 +199,23 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[test]
+    fn escribe_las_peticiones() {
+        let json = serde_json::to_string(&Request {
+            v: 1,
+            operation: Operation::SearchMore { token: "t" },
+        });
+        assert_eq!(json.unwrap(), r#"{"v":1,"op":"search_more","token":"t"}"#);
+    }
+
     #[tokio::test]
     #[ignore = "usa la red"]
-    async fn busca_en_youtube() {
-        let videos = search("canción en español".into()).await.unwrap();
-        assert!(videos.len() >= 10);
+    async fn busca_sigue_y_sugiere() {
+        let first = search("canción en español".into()).await.unwrap();
+        assert!(first.videos.len() >= 10);
+        let more = search_more(first.next.unwrap());
+        let (second, suggestions) = tokio::join!(more, suggest("canci".into()));
+        assert!(second.unwrap().videos.len() >= 10);
+        assert!(!suggestions.unwrap().is_empty());
     }
 }

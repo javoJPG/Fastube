@@ -30,7 +30,8 @@ test('clasifica los errores', () => {
 });
 
 test('rechaza peticiones no válidas', () => {
-  for (const bad of ['', '{', 'null', '{"v":2}', '{"v":1,"op":"x"}', '{"v":1,"op":"search","query":" "}']) {
+  for (const bad of ['', '{', 'null', '{"v":2}', '{"v":1,"op":"x"}', '{"v":1,"op":"search","query":" "}',
+    '{"v":1,"op":"search_more","query":"x"}', '{"v":1,"op":"toString"}']) {
     assert.throws(() => parseRequest(bad), RequestError);
   }
   assert.equal(parseRequest('{"v":1,"op":"search","query":"ñ"}').query, 'ñ');
