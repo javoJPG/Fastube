@@ -1,0 +1,13 @@
+[package]
+name = "fastube"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+
+[dependencies]
+iced = { version = "0.14", default-features = false, features = ["tiny-skia", "crisp", "web-colors", "tokio", "image-without-codecs"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

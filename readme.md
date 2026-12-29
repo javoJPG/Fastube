@@ -1,0 +1,291 @@
+# Fastube: cliente de YouTube nativo en Rust
+
+Aplicación de escritorio para Windows 11, *local-first* y de uso personal. Sin motor web (Chromium/WebView2), sin telemetría propia y sin la API oficial de Google.
+
+> Versiones y servicios comprobados el 2026-12-28 y 29. Lo que aún no está medido se marca como **por medir**.
+
+---
+
+## 1. Alcance
+
+**Versión 1 (MVP):**
+* Buscar vídeos, con paginación.
+* Reproducirlos en una ventana de `mpv`, eligiendo calidad.
+* Ver los vídeos de un canal y suscribirse en local.
+* Historial, favoritos y ajustes guardados en el equipo.
+
+**Fuera de la versión 1:** vídeo incrustado en la ventana de Fastube, descargas, comentarios, directos con chat, inicio de sesión y otros sistemas operativos.
+
+### Objetivos medibles
+
+| Objetivo | Meta | Cómo se mide |
+| :--- | :--- | :--- |
+| RAM de `fastube.exe` en reposo | `< 80 MB` (**por medir**) | Administrador de tareas, compilación *release*. No incluye `mpv` ni Node, que son otros procesos |
+| RAM de Node al consultar | Unos 85–95 MB durante 1–1,5 s (medido); 0 en reposo | El proceso se cierra al responder |
+| RAM tras cargar 100 resultados | `< 150 MB` (**por medir**) | Igual, después de recorrer toda la lista |
+| Fluidez | Sin tirones al desplazarse; la UI nunca espera a la red ni al disco | Prueba manual con 100 tarjetas |
+| CPU en reposo | Cercana a 0 % | Administrador de tareas |
+
+`iced` dibuja cuando algo cambia, así que no se persigue una tasa fija de FPS.
+
+**Medido el 2026-12-29** con la ventana vacía, en *release* y en este equipo:
+
+| Renderizador | RAM (Administrador de tareas) | CPU en 15 s de reposo |
+| :--- | :--- | :--- |
+| `wgpu` | 84,6 MB, por encima de la meta | 453 ms |
+| `tiny-skia` (elegido) | 8,2 MB | 0 ms |
+
+`tiny-skia` dibuja con la CPU. Falta comprobar en la fase 2 que se desplaza con fluidez con miniaturas.
+
+---
+
+## 2. Requisitos del equipo
+
+| Herramienta | Estado en este equipo | Para qué |
+| :--- | :--- | :--- |
+| Rust estable (MSVC) | Instalado, 1.100.1 | Compilar (`iced` 0.14 pide 1.88 o superior) |
+| Visual Studio Build Tools (C++) | Instalado | Enlazador de Windows |
+| Node | Instalado, 26.15.1 | Ejecutar el extractor (YouTube.js) y servir de motor JavaScript a `yt-dlp` (mínimo 22) |
+| `mpv` | Instalado, 0.42.0 | Reproducir |
+| `yt-dlp` | Instalado, 2026.12.12 | Obtener los streams para `mpv` |
+
+```powershell
+winget install --id mpv-player.mpv -e
+```
+
+```powershell
+winget install --id yt-dlp.yt-dlp -e --skip-dependencies
+```
+
+`mpv-player.mpv` es el paquete oficial; `shinchiro.mpv` se descarga del repositorio de un tercero. `--skip-dependencies` evita instalar Deno y FFmpeg, que no hacen falta para reproducir.
+
+`yt-dlp` solo activa Deno por defecto. Para usar el Node ya instalado, Fastube le pasará `js-runtimes=node`. Node es obligatorio: sin él no hay búsqueda ni reproducción.
+
+---
+
+## 3. Stack
+
+| Capa | Crate / herramienta | Notas |
+| :--- | :--- | :--- |
+| Interfaz | `iced` 0.14 | Renderizador por software `tiny-skia`, sin `wgpu`. Feature `image-without-codecs` (las miniaturas las decodifica el crate `image`). `svg` se añade solo si hay iconos SVG |
+| Asincronía | `tokio` 1 | Solo las features necesarias, no `full`. `iced` arranca el runtime; no se usa `#[tokio::main]` |
+| Datos de YouTube | YouTube.js (`youtubei.js` 18.3.0) sobre Node | Proceso que se abre al consultar y se cierra al responder. Versión fijada exacta |
+| Empaquetado del extractor | `esbuild` | Solo en desarrollo. Une el extractor y YouTube.js en un archivo de 1,3 MB |
+| HTTP (miniaturas) | `reqwest` 0.13 | Con `rustls`, solo para descargar miniaturas |
+| Imágenes | `image` 0.25 | Decodificar y reducir las miniaturas antes de pasarlas a `iced` |
+| Caché en memoria | `lru` 0.19 | Límite fijo de miniaturas |
+| Reproductor | `mpv` + `yt-dlp` | Procesos externos. `mpv` se controla por named pipe |
+| Persistencia | `serde`, `serde_json`, `tempfile` | JSON con escritura atómica |
+| Rutas | `directories` 6 | Datos en `%APPDATA%`, caché en `%LOCALAPPDATA%` |
+| Icono y manifiesto | `winresource` 0.1 | Dependencia de compilación |
+
+### `Cargo.toml` completo
+
+Cada dependencia se añade en la fase que la necesita; la fase 0 solo usa `iced`.
+
+```toml
+[package]
+name = "fastube"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+
+[dependencies]
+iced = { version = "0.14", default-features = false, features = ["tiny-skia", "crisp", "web-colors", "tokio", "image-without-codecs"] }
+tokio = { version = "1", features = ["fs", "io-util", "net", "process", "sync", "time"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "webp", "png"] }
+lru = "0.19"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+directories = "6"
+tempfile = "3"
+
+[build-dependencies]
+winresource = "0.1"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+```
+
+---
+
+## 4. Extractor: YouTube.js
+
+### Qué se ha probado
+
+| Función | Resultado |
+| :--- | :--- |
+| Búsqueda | 20 vídeos con título, duración, canal, vistas, fecha y miniaturas |
+| «Cargar más» | Funciona en un proceso nuevo, pasando solo el token de continuación |
+| Vídeos de un canal | 3 canales, 30 vídeos cada uno, todos con fecha y duración |
+| Sugerencias | Funciona |
+| Un solo archivo `.mjs` | Funciona sin instalar paquetes en el equipo de destino |
+| Tiempo por consulta | 1–1,3 s, con el arranque de Node incluido |
+
+Se descartó `rustypipe`: su última versión es de abril de 2025 y los 90 vídeos de canal probados llegaron sin duración ni fecha. El RSS de canales tampoco se usa: YouTube devolvió error 503.
+
+### Cómo se comunica con Fastube
+
+1. Fastube abre `node extractor.mjs`, sin ventana de consola.
+2. Escribe **una petición JSON** en la entrada estándar y la cierra.
+3. El extractor responde con **una línea JSON por resultado** en la salida estándar y termina.
+4. Los avisos van solo a la salida de errores; Fastube los guarda para diagnóstico.
+
+```json
+{"v":1,"op":"search","query":"rust programming"}
+{"v":1,"op":"search_more","token":"..."}
+{"v":1,"op":"suggest","query":"rust prog"}
+{"v":1,"op":"channel","ids":["UCsBjURrPoezykLs9EqgamOA"]}
+```
+
+```json
+{"ok":true,"id":"UCsBjURrPoezykLs9EqgamOA","videos":[],"next":null}
+{"ok":false,"id":"UCsBjURrPoezykLs9EqgamOA","error":{"kind":"network","message":"..."}}
+```
+
+`kind` puede ser `network`, `not_found`, `blocked` o `parse`. Cada vídeo lleva `id`, `title`, `channel_id`, `channel_name`, `duration_s`, `published_text`, `views_text` y `thumbnail`; todos menos `id` y `title` pueden faltar.
+
+### Reglas
+
+* Tiempo máximo de 15 s por consulta. Al vencer, o si el usuario lanza otra búsqueda, se mata el proceso.
+* Las novedades de varios canales van en **un solo proceso**, con 4 canales a la vez, para no abrir un Node por canal.
+* `Innertube.create` usa `retrieve_player: false`: los streams los obtiene `yt-dlp`.
+* El idioma se fija en inglés (`lang: "en"`) para interpretar siempre igual textos como `6d ago`. La interfaz los traduce.
+* YouTube solo da fechas relativas. Se convierten a una fecha aproximada, suficiente para ordenar las novedades.
+* YouTube.js a veces avisa de elementos que no reconoce y aun así responde bien. Un aviso no es un error.
+* El archivo empaquetado se guarda en el repositorio y se incrusta en `fastube.exe`. Al arrancar se copia a `%LOCALAPPDATA%\Fastube\` si falta o ha cambiado.
+
+**Riesgo principal:** YouTube puede cambiar su API interna y romper el extractor. Se arregla actualizando `youtubei.js`, volviendo a empaquetar y pasando las pruebas de red. Solo `extractor/` conoce YouTube.js, así que también se puede sustituir.
+
+**Licencia:** YouTube.js es MIT, sin las obligaciones GPL que traía `rustypipe`.
+
+---
+
+## 5. Estructura del código
+
+```text
+Fastube/
+├── Cargo.toml
+├── build.rs                 # Icono y manifiesto de Windows
+├── readme.md
+├── extractor/
+│   ├── package.json         # youtubei.js y esbuild con versión exacta
+│   ├── package-lock.json
+│   ├── src/main.mjs         # Lee la petición y responde en JSON
+│   └── dist/extractor.mjs   # Empaquetado; se guarda en el repositorio
+├── assets/
+│   ├── icon.ico
+│   └── placeholder.png
+└── src/
+    ├── main.rs              # Ventana y arranque de iced
+    ├── app.rs               # State, Message, update, view, subscription
+    ├── models.rs            # Video, Channel, Config (sin formatos de YouTube.js)
+    ├── error.rs             # Errores con mensaje legible para el usuario
+    ├── services/
+    │   ├── mod.rs
+    │   ├── youtube.rs       # Lanza Node y traduce sus respuestas
+    │   ├── thumbnails.rs    # Descarga, reducción y caché
+    │   └── player.rs        # Lanzar mpv y controlarlo por IPC
+    ├── storage/
+    │   ├── mod.rs
+    │   └── repository.rs    # JSON con escritura atómica
+    └── ui/
+        ├── mod.rs
+        ├── theme.rs
+        ├── sidebar.rs
+        ├── video_card.rs
+        └── player_bar.rs    # Título actual, pausa, calidad y cola
+```
+
+Los archivos se crean en la fase que los necesita, no todos al principio.
+
+---
+
+## 6. Decisiones de diseño
+
+**Interfaz**
+* `update` nunca bloquea: red, disco y procesos van en `Task`.
+* Cada búsqueda lleva un número. Si llega la respuesta de una búsqueda anterior, se descarta.
+* Toda pantalla con datos tiene cuatro estados: cargando, con datos, vacía y error con botón de reintentar.
+
+**Miniaturas**
+* Se descargan como máximo 6 a la vez y se reducen al tamaño de la tarjeta.
+* Memoria: LRU de 100 imágenes. Disco: máximo 200 MB; se borran las más antiguas.
+
+**Reproductor**
+* `mpv` se abre en su propia ventana; Fastube la controla con `--input-ipc-server=\\.\pipe\fastube-<pid>`.
+* Una sola instancia de `mpv`: el siguiente vídeo se envía con `loadfile`.
+* Argumentos base: `--hwdec=auto-safe`, `--force-window=immediate`, `--ytdl-raw-options=js-runtimes=node`.
+* Calidad mediante `--ytdl-format`, por ejemplo `bv*[height<=1080]+ba/b[height<=1080]`.
+* Los argumentos se pasan por separado con `Command`, sin shell, y la URL se construye a partir de un ID validado.
+* Si falta `mpv`, `yt-dlp` o Node 22 o superior, se muestra un aviso con el comando de instalación. Ajustes permite indicar sus rutas.
+
+**Datos**
+* `%APPDATA%\Fastube\`: `config.json`, `history.json`, `favorites.json`, `subscriptions.json`.
+* `%LOCALAPPDATA%\Fastube\`: miniaturas y el extractor copiado desde `fastube.exe`.
+* Cada JSON lleva `version` para poder migrarlo. Se escribe en un temporal de la misma carpeta y luego se reemplaza.
+* Si un JSON está dañado, se renombra a `.bak` y se empieza vacío; nunca se sobrescribe sin copia.
+* El historial guarda como máximo 5.000 entradas.
+
+**Privacidad**
+* No hay cuenta ni telemetría, pero YouTube sigue viendo la IP y las peticiones. Las suscripciones y el historial no salen del equipo.
+
+---
+
+## 7. Fases
+
+Cada fase termina con la aplicación funcionando. No se empieza la siguiente sin cumplir «Hecho cuando».
+
+### Fase 0: Base
+- [x] Instalar `mpv` y `yt-dlp`; comprobar a mano que `mpv` reproduce un vídeo de YouTube con Node.
+- [x] `git init`, `.gitignore` (con `target/` y `node_modules/`) y proyecto `cargo`.
+- [x] Ventana de `iced` con un texto; medir la RAM en *release*.
+
+**Hecho cuando:** la ventana abre, `mpv` reproduce una URL y hay una cifra real de RAM.
+
+### Fase 1: Buscar y reproducir
+- [ ] Mostrar «Abriendo vídeo…» desde el clic: la primera imagen tardó 13,5 s en la prueba (8 s de `yt-dlp` y 4 s de espera que pide YouTube).
+- [ ] `extractor/` con la operación `search` y su empaquetado.
+- [ ] `models.rs`, `error.rs` y `services/youtube.rs`, que lanza el extractor.
+- [ ] Campo de búsqueda y lista de resultados en texto.
+- [ ] `services/player.rs`: abrir el vídeo elegido en `mpv`.
+
+**Hecho cuando:** se busca, se hace clic y el vídeo se reproduce; sin internet o sin Node aparece un error claro, y no quedan procesos de Node abiertos.
+
+### Fase 2: Tarjetas y miniaturas
+- [ ] `video_card.rs`, `theme.rs` y `thumbnails.rs` con caché.
+- [ ] Operación `search_more` y botón «Cargar más».
+- [ ] Operación `suggest` y sugerencias al escribir, con una pausa de 300 ms antes de consultar.
+
+**Hecho cuando:** 100 resultados se recorren sin tirones y se cumple la meta de RAM. Si `tiny-skia` no va fluido con miniaturas, se vuelve a `wgpu` y se revisa la meta.
+
+### Fase 3: Datos locales
+- [ ] `repository.rs`, historial, favoritos y barra lateral.
+
+**Hecho cuando:** los datos sobreviven a cerrar la aplicación y un JSON dañado no la rompe.
+
+### Fase 4: Canales y suscripciones
+- [ ] Operación `channel`, página de canal y suscripción local.
+- [ ] Novedades: un solo proceso para todos los canales y caché de 15 minutos.
+
+**Hecho cuando:** las novedades cargan aunque falle uno de los canales.
+
+### Fase 5: Control del reproductor
+- [ ] IPC con `mpv`: pausa, progreso, cola y calidad.
+- [ ] `player_bar.rs`.
+
+**Hecho cuando:** la barra refleja el estado real de `mpv` y cerrarlo a mano no deja la aplicación colgada.
+
+### Fase 6: Cierre
+- [ ] Ajustes, icono, manifiesto y compilación *release* sin consola.
+- [ ] Repetir las mediciones de la sección 1.
+
+**Hecho cuando:** `fastube.exe` se abre con doble clic y cumple los objetivos.
+
+### Pruebas
+* Unitarias: lectura de respuestas del extractor (incluidas incompletas o dañadas), fechas relativas, validación de IDs, argumentos de `mpv`, lectura y escritura de JSON.
+* De red: marcadas con `#[ignore]` y ejecutadas aparte, para detectar si YouTube ha cambiado.
+* En cada fase: `cargo fmt --check`, `cargo clippy -- -D warnings` y `cargo test`.
