@@ -1,0 +1,14 @@
+{
+  "name": "fastube-extractor",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "build": "esbuild src/main.mjs --bundle --platform=node --target=node22 --format=esm --legal-comments=inline --outfile=dist/extractor.mjs",
+    "test": "node --test test/unit.test.mjs",
+    "test:net": "node --test test/net.test.mjs"
+  },
+  "dependencies": { "youtubei.js": "18.3.0" },
+  "devDependencies": { "esbuild": "0.28.2" }
+}

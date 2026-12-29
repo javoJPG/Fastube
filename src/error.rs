@@ -1,0 +1,71 @@
+use std::fmt;
+
+/// Programa externo que Fastube necesita.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tool {
+    Node,
+    Mpv,
+    YtDlp,
+}
+
+impl Tool {
+    pub fn exe(self) -> &'static str {
+        match self {
+            Self::Node => "node.exe",
+            Self::Mpv => "mpv.exe",
+            Self::YtDlp => "yt-dlp.exe",
+        }
+    }
+
+    fn install_command(self) -> &'static str {
+        match self {
+            Self::Node => "winget install --id OpenJS.NodeJS.LTS -e",
+            Self::Mpv => "winget install --id mpv-player.mpv -e",
+            Self::YtDlp => "winget install --id yt-dlp.yt-dlp -e --skip-dependencies",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Error {
+    MissingTool(Tool),
+    OldNode,
+    Network,
+    Blocked,
+    Timeout,
+    /// El extractor falló o respondió algo que no se entiende.
+    Extractor(String),
+    Player(String),
+    Io(String),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MissingTool(tool) => write!(
+                f,
+                "Falta {}. Instálalo con:\n{}\ny vuelve a abrir Fastube.",
+                tool.exe().trim_end_matches(".exe"),
+                tool.install_command()
+            ),
+            Self::OldNode => write!(f, "Fastube necesita Node 22 o superior. Actualízalo."),
+            Self::Network => write!(f, "No se pudo conectar con YouTube. Revisa tu conexión."),
+            Self::Blocked => write!(
+                f,
+                "YouTube ha rechazado la petición. Espera unos minutos y reinténtalo."
+            ),
+            Self::Timeout => write!(f, "YouTube tarda demasiado en responder."),
+            Self::Extractor(detail) => {
+                write!(f, "No se pudo leer la respuesta de YouTube.\n{detail}")
+            }
+            Self::Player(detail) => write!(f, "No se pudo reproducir: {detail}"),
+            Self::Io(detail) => write!(f, "Error del sistema: {detail}"),
+        }
+    }
+}
+
+impl From<std::io::Error> for Error {
+    fn from(e: std::io::Error) -> Self {
+        Self::Io(e.to_string())
+    }
+}

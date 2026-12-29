@@ -146,7 +146,7 @@ Se descartó `rustypipe`: su última versión es de abril de 2025 y los 90 víde
 {"ok":false,"id":"UCsBjURrPoezykLs9EqgamOA","error":{"kind":"network","message":"..."}}
 ```
 
-`kind` puede ser `network`, `not_found`, `blocked` o `parse`. Cada vídeo lleva `id`, `title`, `channel_id`, `channel_name`, `duration_s`, `published_text`, `views_text` y `thumbnail`; todos menos `id` y `title` pueden faltar.
+`kind` puede ser `network`, `not_found`, `blocked`, `old_node`, `bad_request` o `parse`. Cada vídeo lleva `id`, `title`, `channel_id`, `channel_name`, `duration_s`, `published_text`, `views_text` y `thumbnail`; todos menos `id` y `title` pueden faltar.
 
 ### Reglas
 
@@ -174,7 +174,8 @@ Fastube/
 ├── extractor/
 │   ├── package.json         # youtubei.js y esbuild con versión exacta
 │   ├── package-lock.json
-│   ├── src/main.mjs         # Lee la petición y responde en JSON
+│   ├── src/                 # Lee la petición y responde en JSON
+│   ├── test/                # Pruebas unitarias y de red
 │   └── dist/extractor.mjs   # Empaquetado; se guarda en el repositorio
 ├── assets/
 │   ├── icon.ico
@@ -186,6 +187,7 @@ Fastube/
     ├── error.rs             # Errores con mensaje legible para el usuario
     ├── services/
     │   ├── mod.rs
+    │   ├── tools.rs         # Localiza Node, mpv y yt-dlp
     │   ├── youtube.rs       # Lanza Node y traduce sus respuestas
     │   ├── thumbnails.rs    # Descarga, reducción y caché
     │   └── player.rs        # Lanzar mpv y controlarlo por IPC
@@ -217,7 +219,9 @@ Los archivos se crean en la fase que los necesita, no todos al principio.
 
 **Reproductor**
 * `mpv` se abre en su propia ventana; Fastube la controla con `--input-ipc-server=\\.\pipe\fastube-<pid>`.
-* Una sola instancia de `mpv`: el siguiente vídeo se envía con `loadfile`.
+* Una sola instancia de `mpv`. Por ahora, elegir otro vídeo cierra la anterior y abre una nueva; en la fase 5 se enviará con `loadfile`.
+* Al cerrar Fastube se cierra `mpv`.
+* El inicio se detecta con `--term-playing-msg`, que `mpv` solo escribe si `--msg-level` incluye `term-msg=info`.
 * Argumentos base: `--hwdec=auto-safe`, `--force-window=immediate`, `--ytdl-raw-options=js-runtimes=node`.
 * Calidad mediante `--ytdl-format`, por ejemplo `bv*[height<=1080]+ba/b[height<=1080]`.
 * Los argumentos se pasan por separado con `Command`, sin shell, y la URL se construye a partir de un ID validado.
@@ -247,13 +251,15 @@ Cada fase termina con la aplicación funcionando. No se empieza la siguiente sin
 **Hecho cuando:** la ventana abre, `mpv` reproduce una URL y hay una cifra real de RAM.
 
 ### Fase 1: Buscar y reproducir
-- [ ] Mostrar «Abriendo vídeo…» desde el clic: la primera imagen tardó 13,5 s en la prueba (8 s de `yt-dlp` y 4 s de espera que pide YouTube).
-- [ ] `extractor/` con la operación `search` y su empaquetado.
-- [ ] `models.rs`, `error.rs` y `services/youtube.rs`, que lanza el extractor.
-- [ ] Campo de búsqueda y lista de resultados en texto.
-- [ ] `services/player.rs`: abrir el vídeo elegido en `mpv`.
+- [x] Mostrar «Abriendo vídeo…» desde el clic: la primera imagen tardó 13,5 s en la prueba (8 s de `yt-dlp` y 4 s de espera que pide YouTube).
+- [x] `extractor/` con la operación `search` y su empaquetado.
+- [x] `models.rs`, `error.rs` y `services/youtube.rs`, que lanza el extractor.
+- [x] Campo de búsqueda y lista de resultados en texto.
+- [x] `services/player.rs`: abrir el vídeo elegido en `mpv`.
 
 **Hecho cuando:** se busca, se hace clic y el vídeo se reproduce; sin internet o sin Node aparece un error claro, y no quedan procesos de Node abiertos.
+
+**Comprobado el 2026-12-29:** resultados en 1–2 s, reproducción unos 14 s después del clic y 9,5 MB de RAM con 20 resultados en texto.
 
 ### Fase 2: Tarjetas y miniaturas
 - [ ] `video_card.rs`, `theme.rs` y `thumbnails.rs` con caché.
@@ -288,4 +294,21 @@ Cada fase termina con la aplicación funcionando. No se empieza la siguiente sin
 ### Pruebas
 * Unitarias: lectura de respuestas del extractor (incluidas incompletas o dañadas), fechas relativas, validación de IDs, argumentos de `mpv`, lectura y escritura de JSON.
 * De red: marcadas con `#[ignore]` y ejecutadas aparte, para detectar si YouTube ha cambiado.
+* Completa: `iced_test` maneja la aplicación real (escribe, pulsa y reproduce) y comprueba que no quedan procesos.
 * En cada fase: `cargo fmt --check`, `cargo clippy -- -D warnings` y `cargo test`.
+
+```powershell
+cargo test
+```
+
+Con las de red, que además abren `mpv` con sonido:
+
+```powershell
+cargo test -- --include-ignored
+```
+
+Tras cambiar `extractor/src/` hay que volver a empaquetar (la primera vez, con `npm install` antes):
+
+```powershell
+npm run build --prefix extractor
+```
