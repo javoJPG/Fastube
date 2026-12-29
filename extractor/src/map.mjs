@@ -9,6 +9,7 @@ export function mapVideo(v) {
     title,
     channel_id: v.author?.id || null,
     channel_name: v.author?.name || null,
+    channel_avatar: v.author?.thumbnails?.[0]?.url || null,
     // En los directos YouTube.js no da una duración útil.
     duration_s: v.duration?.seconds > 0 ? v.duration.seconds : null,
     published_text: v.published?.text || null,
@@ -37,6 +38,36 @@ export function mapLockup(v) {
     // Van de mayor a menor; en la búsqueda, al revés.
     thumbnail: v.content_image?.image?.[0]?.url ?? null,
   };
+}
+
+/** Los vídeos de un mix y el último de ellos. Sin mix, como en lo que no es música, vacío. */
+export function mapMix(data) {
+  const contents = data?.contents?.twoColumnWatchNextResults?.playlist?.playlist?.contents ?? [];
+  const videos = contents.map((c) => c.playlistPanelVideoRenderer).filter((v) => v?.videoId && textOf(v.title)).map((v) => {
+    const author = v.shortBylineText?.runs?.[0];
+    return {
+      id: v.videoId,
+      title: textOf(v.title),
+      channel_id: author?.navigationEndpoint?.browseEndpoint?.browseId ?? null,
+      channel_name: author?.text ?? null,
+      duration_s: parseDuration(textOf(v.lengthText) ?? ''),
+      published_text: null,
+      views_text: null,
+      // Van de menor a mayor.
+      thumbnail: v.thumbnail?.thumbnails?.at(-1)?.url ?? null,
+    };
+  });
+  const id = videos.at(-1)?.id;
+  return { videos, end: id ? { id, offset: contents.length } : null };
+}
+
+function textOf(field) {
+  return field?.simpleText ?? field?.runs?.map((run) => run.text).join('') ?? null;
+}
+
+/** La foto del canal, en los datos de su página. */
+export function channelAvatar(data) {
+  return data?.metadata?.channelMetadataRenderer?.avatar?.thumbnails?.at(-1)?.url ?? null;
 }
 
 /** `1:05:48` → 3948. */
@@ -72,7 +103,11 @@ export class OldNodeError extends Error {}
 export class NotFoundError extends Error {}
 
 /** Dato obligatorio de cada operación. */
-const FIELDS = { search: 'query', search_more: 'token', suggest: 'query', channel: 'ids', channel_more: 'token' };
+const FIELDS = {
+  search: 'query', search_more: 'token', search_many: 'queries', suggest: 'query', channel: 'ids', channel_more: 'token',
+  mixes: 'seeds', mix_more: 'token',
+};
+const LISTS = { ids: (id) => /^UC[\w-]{22}$/.test(id), queries: isText, seeds: (id) => /^[\w-]{11}$/.test(id) };
 
 export function parseRequest(text) {
   let req;
@@ -84,11 +119,14 @@ export function parseRequest(text) {
   if (req?.v !== 1) throw new RequestError('versión de petición no admitida');
   const field = Object.hasOwn(FIELDS, req.op) ? FIELDS[req.op] : null;
   if (!field) throw new RequestError('operación desconocida');
-  const valid = field === 'ids' ? areChannels(req.ids) : typeof req[field] === 'string' && req[field].trim();
+  const value = req[field];
+  const each = LISTS[field];
+  const valid = each ? Array.isArray(value) && value.length > 0 && value.every(each) : isText(value);
+  if (req.op === 'mix_more' && !/^[\w-]{11} [\w-]{11} \d+$/.test(value)) throw new RequestError('token no válido');
   if (!valid) throw new RequestError(`falta ${field} o no es válido`);
   return req;
 }
 
-function areChannels(ids) {
-  return Array.isArray(ids) && ids.length > 0 && ids.every((id) => /^UC[\w-]{22}$/.test(id));
+function isText(value) {
+  return typeof value === 'string' && value.trim() !== '';
 }

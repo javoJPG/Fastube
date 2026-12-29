@@ -1,15 +1,72 @@
+use std::collections::VecDeque;
+
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::services::player::Quality;
 use crate::services::tools::Paths;
 use crate::storage::Entry;
+use crate::ui::theme::Style;
 
-/// Lo que se elige en Ajustes. Lo que falte en el archivo queda por defecto.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Lo que se elige en Ajustes, en Estilos y en el reproductor. Lo que falte en el
+/// archivo queda por defecto.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub quality: Quality,
     pub programs: Paths,
+    pub style: Style,
+    /// De 0 a 100.
+    pub volume: u8,
+    pub muted: bool,
+    /// Sigue con otro vídeo de la misma lista al acabar la cola.
+    pub autoplay: bool,
+    /// Idioma de los últimos subtítulos elegidos.
+    pub subtitles: Option<String>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            quality: Quality::default(),
+            programs: Paths::default(),
+            style: Style::default(),
+            volume: 100,
+            muted: false,
+            autoplay: false,
+            subtitles: None,
+        }
+    }
+}
+
+/// Un valor que no se entiende cuenta como si faltara.
+pub fn or_default<'de, D, T>(value: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeOwned + Default,
+{
+    let value = serde_json::Value::deserialize(value)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
+}
+
+/// Cómo se dejó Fastube al cerrarlo.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Session {
+    pub queue: VecDeque<Video>,
+    /// Últimas búsquedas, la más reciente primero.
+    pub searches: Vec<String>,
+    /// Ancho y alto de la ventana.
+    pub size: Option<(f32, f32)>,
+    pub maximized: bool,
+}
+
+impl Entry for Session {
+    type Id = ();
+
+    fn id(&self) -> &() {
+        &()
+    }
 }
 
 /// Solo hay una, así que no necesita nada que la distinga.
@@ -42,6 +99,33 @@ impl From<VideoId> for String {
     fn from(id: VideoId) -> Self {
         id.0
     }
+}
+
+/// El vídeo de un enlace de YouTube.
+pub fn linked_video(text: &str) -> Option<VideoId> {
+    let text = text.trim();
+    let rest = text
+        .strip_prefix("https://")
+        .or_else(|| text.strip_prefix("http://"))
+        .unwrap_or(text);
+    let (host, path) = rest.split_once('/')?;
+    let host = ["www.", "m.", "music."]
+        .iter()
+        .find_map(|prefix| host.strip_prefix(prefix))
+        .unwrap_or(host);
+    let id = match host {
+        "youtu.be" => path,
+        "youtube.com" => match path.split_once('/') {
+            Some(("shorts" | "live" | "embed", id)) => id,
+            _ => path
+                .strip_prefix("watch?")?
+                .split('&')
+                .find_map(|part| part.strip_prefix("v="))?,
+        },
+        _ => return None,
+    };
+    let id = id.split(['?', '&', '#', '/']).next()?;
+    VideoId::try_from(id.to_owned()).ok()
 }
 
 impl TryFrom<String> for VideoId {
@@ -91,6 +175,9 @@ pub struct Subscription {
     pub channel: Channel,
     /// Cuándo se creó, en segundos desde 1970.
     pub at: u64,
+    /// Dirección de su foto, si se sabe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar: Option<String>,
 }
 
 impl Entry for Subscription {
@@ -109,6 +196,9 @@ pub struct Video {
     #[serde(default, deserialize_with = "valid_or_none")]
     pub channel_id: Option<ChannelId>,
     pub channel_name: Option<String>,
+    /// Dirección de la foto del canal, si se sabe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_avatar: Option<String>,
     pub duration_s: Option<u32>,
     pub published_text: Option<String>,
     pub views_text: Option<String>,
@@ -152,6 +242,9 @@ pub struct Saved {
     pub video: Video,
     /// Cuándo se vio o se guardó, en segundos desde 1970.
     pub at: u64,
+    /// Segundo en el que se dejó.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position: Option<u32>,
 }
 
 impl Entry for Saved {
@@ -172,7 +265,20 @@ impl Saved {
                 ..video.clone()
             },
             at,
+            position: None,
         }
+    }
+
+    /// Parte ya vista, entre 0 y 1.
+    pub fn progress(&self) -> Option<f32> {
+        let duration = self.video.duration_s.filter(|duration| *duration > 0)?;
+        Some((self.position? as f32 / duration as f32).min(1.0))
+    }
+
+    /// Dónde seguir. Lo recién empezado o casi acabado se ve desde el principio.
+    pub fn resume(&self) -> Option<u32> {
+        let position = self.position.filter(|position| *position >= 10)?;
+        (self.progress()? < 0.95).then_some(position)
     }
 }
 
@@ -373,6 +479,45 @@ mod tests {
             (800 * 86_400, "hace 2 años"),
         ] {
             assert_eq!(time_ago(seconds), expected);
+        }
+    }
+
+    #[test]
+    fn reconoce_los_enlaces() {
+        for link in [
+            "https://www.youtube.com/watch?v=5C_HPTJg5ek",
+            " https://m.youtube.com/watch?list=x&v=5C_HPTJg5ek&t=3s ",
+            "youtu.be/5C_HPTJg5ek?si=abc",
+            "https://youtube.com/shorts/5C_HPTJg5ek",
+        ] {
+            let id = linked_video(link).map(String::from);
+            assert_eq!(id.as_deref(), Some("5C_HPTJg5ek"), "{link}");
+        }
+        for other in [
+            "rust",
+            "5C_HPTJg5ek",
+            "ac/dc",
+            "https://example.org/watch?v=5C_HPTJg5ek",
+            "https://youtube.com/watch?v=corto",
+            "https://youtube.com/@fireship",
+        ] {
+            assert_eq!(linked_video(other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn sigue_por_donde_se_dejo() {
+        let video = r#"{"id":"5C_HPTJg5ek","title":"t","channel_name":null,"duration_s":200}"#;
+        let video = serde_json::from_str(video).unwrap();
+        let mut saved = Saved::new(&video, 1);
+        for (position, resume) in [
+            (None, None),
+            (Some(5), None),
+            (Some(100), Some(100)),
+            (Some(195), None),
+        ] {
+            saved.position = position;
+            assert_eq!(saved.resume(), resume);
         }
     }
 

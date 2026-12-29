@@ -43,6 +43,10 @@ pub enum Error {
     /// El extractor falló o respondió algo que no se entiende.
     Extractor(String),
     Player(String),
+    /// Lo que ha dicho Google sobre la cuenta, ya explicado.
+    Google(String),
+    /// Google ya no acepta el permiso guardado.
+    SignedOut,
     Io(String),
 }
 
@@ -67,6 +71,11 @@ impl fmt::Display for Error {
                 write!(f, "No se pudo leer la respuesta de YouTube.\n{detail}")
             }
             Self::Player(detail) => write!(f, "No se pudo reproducir: {detail}"),
+            Self::Google(detail) => write!(f, "{detail}"),
+            Self::SignedOut => write!(
+                f,
+                "El permiso de Google ha caducado. Vuelve a iniciar sesión en Ajustes."
+            ),
             Self::Io(detail) => write!(f, "Error del sistema: {detail}"),
         }
     }

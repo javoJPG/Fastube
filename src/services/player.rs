@@ -19,6 +19,7 @@ use tokio::process::{Child, Command as Process};
 use tokio::time::{Instant, sleep, timeout};
 
 use super::CREATE_NO_WINDOW;
+use super::native::Host;
 use super::resolver::{Media, Resolver, Subtitle};
 use super::tools::Tools;
 use crate::error::{Error, Tool};
@@ -111,6 +112,58 @@ pub enum Command {
     Pause(bool),
     /// Salta a ese segundo.
     Seek(u32),
+    /// De 0 a 100.
+    Volume(u8),
+    Mute(bool),
+    /// En tanto por ciento.
+    Speed(u16),
+    /// El número de un [`Track`], o ninguno.
+    Subtitles(Option<i64>),
+    /// Muestra los controles propios de `mpv` al mover el ratón.
+    Controls(bool),
+    /// Sin imagen sigue el sonido, y no se descarga ni se dibuja el vídeo.
+    Picture(bool),
+}
+
+/// Con qué se abre `mpv`.
+#[derive(Debug, Clone, Copy)]
+pub struct Setup {
+    /// Dónde dibuja el vídeo; sin ella, en su propia ventana.
+    pub host: Option<Host>,
+    pub volume: u8,
+    pub muted: bool,
+}
+
+/// Unos subtítulos disponibles.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Track {
+    pub id: i64,
+    pub name: String,
+    /// Código del idioma: `es`, `en-US`.
+    pub language: String,
+}
+
+/// Lo que el usuario hace sobre el vídeo y decide Fastube.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Input {
+    Click,
+    Fullscreen,
+    Escape,
+    Next,
+    Subtitles,
+    Close,
+}
+
+impl Input {
+    /// Tecla de `mpv`, y nombre con el que avisa.
+    const KEYS: [(&str, &str, Self); 6] = [
+        ("MBTN_LEFT", "clic", Self::Click),
+        ("f", "pantalla", Self::Fullscreen),
+        ("ESC", "salir", Self::Escape),
+        ("n", "siguiente", Self::Next),
+        ("c", "subtitulos", Self::Subtitles),
+        ("q", "cerrar", Self::Close),
+    ];
 }
 
 /// Lo que `mpv` está haciendo, en segundos enteros.
@@ -129,6 +182,11 @@ pub struct Status {
 pub enum Event {
     Playing(u64),
     Status(u64, Status),
+    /// Volumen, y si está silenciado.
+    Volume(u8, bool),
+    /// Subtítulos que hay, y el elegido.
+    Tracks(u64, Vec<Track>, Option<i64>),
+    Input(Input),
     /// Llegó al final o no se pudo reproducir. `mpv` sigue abierto.
     Ended(u64, Result<(), Error>),
     /// `mpv` ya no está: el usuario lo cerró o hubo un error.
@@ -136,9 +194,13 @@ pub enum Event {
 }
 
 /// Abre `mpv` y obedece las órdenes. Al descartar el flujo se cierra `mpv`.
-pub fn open(commands: UnboundedReceiver<Command>, resolver: Resolver) -> impl Stream<Item = Event> {
+pub fn open(
+    commands: UnboundedReceiver<Command>,
+    resolver: Resolver,
+    setup: Setup,
+) -> impl Stream<Item = Event> {
     stream::channel(16, async move |mut events: Sender<Event>| {
-        let result = run(commands, &resolver, &mut events).await;
+        let result = run(commands, &resolver, setup, &mut events).await;
         let _ = events.send(Event::Closed(result)).await;
     })
 }
@@ -146,6 +208,7 @@ pub fn open(commands: UnboundedReceiver<Command>, resolver: Resolver) -> impl St
 async fn run(
     mut commands: UnboundedReceiver<Command>,
     resolver: &Resolver,
+    setup: Setup,
     events: &mut Sender<Event>,
 ) -> Result<(), Error> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -159,7 +222,7 @@ async fn run(
     tools.find(Tool::YtDlp)?;
     tools.find(Tool::Node)?;
     let mut child = Process::new(mpv)
-        .args(arguments(&pipe))
+        .args(arguments(&pipe, setup))
         .env("PATH", tools.path_var())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -173,7 +236,7 @@ async fn run(
     let mut session = Session::default();
     // Consulta de la vía rápida; cambiar de vídeo la sustituye.
     let mut resolving: BoxFuture<'static, Option<Arc<Media>>> = pending().boxed();
-    let mut messages = setup();
+    let mut messages = greeting();
     while write.write_all(&encode(&messages)).await.is_ok() {
         messages = tokio::select! {
             line = lines.next_segment() => {
@@ -224,17 +287,32 @@ async fn connect(pipe: &str, child: &mut Child) -> Result<NamedPipeClient, Error
     }
 }
 
-fn arguments(pipe: &str) -> Vec<String> {
-    vec![
+fn arguments(pipe: &str, setup: Setup) -> Vec<String> {
+    let mut arguments = vec![
         // Sigue abierto entre un vídeo y el siguiente.
         "--idle=yes".to_owned(),
         "--force-window=immediate".to_owned(),
         // Sin el cartel de «suelta aquí un archivo» mientras se abre el vídeo.
         "--script-opts-append=osc-idlescreen=no".to_owned(),
         "--hwdec=auto-safe".to_owned(),
+        // Reescala de forma más simple: un tercio menos de procesador y 50 MB menos.
+        "--profile=fast".to_owned(),
+        // Por defecto guarda hasta 200 MB de vídeo en memoria.
+        "--demuxer-max-bytes=64MiB".to_owned(),
+        "--demuxer-max-back-bytes=16MiB".to_owned(),
         "--ytdl-raw-options=js-runtimes=node".to_owned(),
         format!("--input-ipc-server={pipe}"),
-    ]
+        "--volume-max=100".to_owned(),
+        format!("--volume={}", setup.volume.min(100)),
+        format!("--mute={}", if setup.muted { "yes" } else { "no" }),
+    ];
+    if let Some(host) = setup.host {
+        arguments.push(format!("--wid={}", host.id()));
+        // Fastube tiene los suyos debajo del vídeo.
+        arguments.push("--script-opts-append=osc-visibility=never".to_owned());
+        arguments.push("--window-dragging=no".to_owned());
+    }
+    arguments
 }
 
 /// `mpv` lee un objeto JSON por línea.
@@ -245,18 +323,41 @@ fn encode(messages: &[Value]) -> Vec<u8> {
         .collect()
 }
 
-/// Avisos que se piden a `mpv` al abrirlo.
-fn setup() -> Vec<Value> {
+/// Teclas y avisos que se piden a `mpv` al abrirlo.
+fn greeting() -> Vec<Value> {
     let mut messages = vec![
         json!({"command": ["request_log_messages", "error"]}),
         // YouTube frena las descargas que se piden en trozos mayores.
         json!({"command": ["set_property", "curl-max-request-size", 10_485_760]}),
         json!({"command": ["set_property", "stream-lavf-o", {"request_size": "10485760"}]}),
     ];
-    for (id, name) in ["pause", "time-pos", "duration", "paused-for-cache"]
-        .into_iter()
-        .enumerate()
-    {
+    for (key, name, _) in Input::KEYS {
+        let send = format!("script-message fastube {name}");
+        messages.push(json!({"command": ["keybind", key, send]}));
+    }
+    for (key, action) in [
+        // Dos clics seguidos ya los reconoce Fastube.
+        ("MBTN_LEFT_DBL", "ignore"),
+        ("UP", "add volume 5"),
+        ("DOWN", "add volume -5"),
+        ("k", "cycle pause"),
+        ("j", "seek -10"),
+        ("l", "seek 10"),
+        // Guardaría una captura en cualquier carpeta.
+        ("s", "ignore"),
+    ] {
+        messages.push(json!({"command": ["keybind", key, action]}));
+    }
+    let watched = [
+        "pause",
+        "time-pos",
+        "duration",
+        "paused-for-cache",
+        "volume",
+        "mute",
+        "track-list",
+    ];
+    for (id, name) in watched.into_iter().enumerate() {
         messages.push(json!({"command": ["observe_property", id + 1, name]}));
     }
     messages
@@ -310,6 +411,8 @@ struct Session {
     problem: Option<String>,
     status: Status,
     sent: Option<Status>,
+    tracks: (Vec<Track>, Option<i64>),
+    volume: (u8, bool),
 }
 
 #[derive(Deserialize)]
@@ -324,6 +427,8 @@ struct Reply {
     playlist_entry_id: Option<u64>,
     file_error: Option<String>,
     text: Option<String>,
+    #[serde(default)]
+    args: Vec<String>,
 }
 
 impl Session {
@@ -336,6 +441,7 @@ impl Session {
             Command::Load(load) => {
                 *self = Self {
                     load: Some(load),
+                    volume: self.volume,
                     ..Self::default()
                 };
                 vec![
@@ -348,6 +454,27 @@ impl Session {
                 vec![json!({"command": ["set_property", "pause", paused]})]
             }
             Command::Seek(second) => vec![json!({"command": ["seek", second, "absolute"]})],
+            Command::Volume(volume) => {
+                vec![json!({"command": ["set_property", "volume", volume]})]
+            }
+            Command::Mute(muted) => vec![json!({"command": ["set_property", "mute", muted]})],
+            Command::Speed(percent) => {
+                vec![json!({"command": ["set_property", "speed", f64::from(percent) / 100.0]})]
+            }
+            Command::Subtitles(track) => {
+                let track = track.map_or(json!("no"), Value::from);
+                vec![json!({"command": ["set_property", "sid", track]})]
+            }
+            Command::Picture(shown) => {
+                let track = if shown { "auto" } else { "no" };
+                vec![json!({"command": ["set_property", "vid", track]})]
+            }
+            Command::Controls(shown) => {
+                let shown = if shown { "auto" } else { "never" };
+                vec![
+                    json!({"command": ["script-message-to", "osc", "osc-visibility", shown, "no-osd"]}),
+                ]
+            }
         }
     }
 
@@ -414,6 +541,15 @@ impl Session {
                 let name = reply.name.unwrap_or_default();
                 (self.property(&name, &reply.data), Vec::new())
             }
+            ("client-message", _) => {
+                let input = match reply.args.as_slice() {
+                    [app, name] if app == "fastube" => {
+                        Input::KEYS.iter().find(|(_, known, _)| known == name)
+                    }
+                    _ => None,
+                };
+                (input.map(|(_, _, input)| Event::Input(*input)), Vec::new())
+            }
             ("file-loaded", _) if self.entry.is_some() => (None, std::mem::take(&mut self.extras)),
             ("playback-restart", _) if self.entry.is_some() && !self.started => {
                 self.started = true;
@@ -465,6 +601,25 @@ impl Session {
 
     /// `mpv` avisa en cada fotograma; solo interesa si cambia algo visible.
     fn property(&mut self, name: &str, data: &Value) -> Option<Event> {
+        match name {
+            "volume" | "mute" => {
+                let (volume, muted) = &mut self.volume;
+                if let Some(value) = data.as_f64() {
+                    *volume = value.clamp(0.0, 100.0).round() as u8;
+                }
+                *muted = data.as_bool().unwrap_or(*muted);
+                return Some(Event::Volume(*volume, *muted));
+            }
+            "track-list" => {
+                let tracks = subtitles(data);
+                if self.entry.is_none() || self.tracks == tracks {
+                    return None;
+                }
+                self.tracks = tracks.clone();
+                return Some(Event::Tracks(self.number(), tracks.0, tracks.1));
+            }
+            _ => {}
+        }
         let seconds = data.as_f64().map(|seconds| seconds.max(0.0) as u32);
         match name {
             "pause" => self.status.paused = data.as_bool().unwrap_or(false),
@@ -480,6 +635,32 @@ impl Session {
         self.sent = Some(self.status);
         Some(Event::Status(self.number(), self.status))
     }
+}
+
+/// Los subtítulos de `track-list`, y el que está puesto.
+fn subtitles(tracks: &Value) -> (Vec<Track>, Option<i64>) {
+    let mut found = Vec::new();
+    let mut chosen = None;
+    for track in tracks.as_array().into_iter().flatten() {
+        let Some(id) = track["id"].as_i64().filter(|_| track["type"] == "sub") else {
+            continue;
+        };
+        if track["selected"] == true {
+            chosen = Some(id);
+        }
+        let text = |name: &str| track[name].as_str().unwrap_or_default().to_owned();
+        let (title, language) = (text("title"), text("lang"));
+        found.push(Track {
+            id,
+            name: if title.is_empty() {
+                language.clone()
+            } else {
+                title
+            },
+            language,
+        });
+    }
+    (found, chosen)
 }
 
 /// `[ytdl_hook] ERROR: [youtube] ID: motivo` → `motivo`.
@@ -500,6 +681,46 @@ pub static ONE_MPV: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 mod tests {
     use super::*;
     use iced::futures::channel::mpsc::{UnboundedSender, unbounded};
+
+    const SETUP: Setup = Setup {
+        host: None,
+        volume: 0,
+        muted: true,
+    };
+
+    /// Mensajes reales de `mpv` 0.42.
+    #[test]
+    fn cuenta_lo_que_se_hace_sobre_el_video() {
+        let mut session = Session::default();
+        let mut hear = |line: &str| session.hear(line.as_bytes()).0;
+        assert_eq!(
+            hear(r#"{"event":"client-message","args":["fastube","clic"]}"#),
+            Some(Event::Input(Input::Click))
+        );
+        assert_eq!(hear(r#"{"event":"client-message","args":["osc-x"]}"#), None);
+        assert_eq!(
+            hear(r#"{"event":"property-change","name":"volume","data":64.6}"#),
+            Some(Event::Volume(65, false))
+        );
+        assert_eq!(
+            hear(r#"{"event":"property-change","name":"mute","data":true}"#),
+            Some(Event::Volume(65, true))
+        );
+
+        let tracks = r#"{"event":"property-change","name":"track-list","data":[
+            {"id":1,"type":"video","selected":true},
+            {"id":1,"type":"sub","selected":false,"title":"Spanish","lang":"es"},
+            {"id":2,"type":"sub","selected":true,"lang":"en"}]}"#;
+        assert_eq!(hear(tracks), None, "aún no hay ningún vídeo");
+        session.tell(Command::Load(load(1, "a")));
+        let loaded = r#"{"data":{"playlist_entry_id":1},"request_id":1,"error":"success"}"#;
+        session.hear(loaded.as_bytes());
+        let Some(Event::Tracks(1, found, Some(2))) = session.hear(tracks.as_bytes()).0 else {
+            panic!("no da los subtítulos");
+        };
+        assert_eq!((found.len(), found[0].name.as_str()), (2, "Spanish"));
+        assert_eq!(session.hear(tracks.as_bytes()).0, None, "no se repite");
+    }
 
     fn load(number: u64, url: &str) -> Load {
         Load {
@@ -646,7 +867,7 @@ mod tests {
 
     fn start() -> (UnboundedSender<Command>, impl Stream<Item = Event> + Unpin) {
         let (sender, commands) = unbounded();
-        (sender, Box::pin(open(commands, Resolver::default())))
+        (sender, Box::pin(open(commands, Resolver::default(), SETUP)))
     }
 
     /// El primer aviso que cumple `wanted`.
@@ -723,7 +944,7 @@ mod tests {
         resolver.clone().warm(Quality(360)).await;
         sleep(Duration::from_secs(6)).await;
         let (send, commands) = unbounded();
-        let mut events = Box::pin(open(commands, resolver.clone()));
+        let mut events = Box::pin(open(commands, resolver.clone(), SETUP));
         let tell = |command| send.unbounded_send(command).unwrap();
 
         let time = Instant::now();

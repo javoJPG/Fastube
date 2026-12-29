@@ -278,6 +278,8 @@ struct Info {
     requested_formats: Option<Vec<Format>>,
     chapters: Option<Vec<Chapter>>,
     requested_subtitles: Option<BTreeMap<String, RawSubtitle>>,
+    /// Por idioma, en varios formatos.
+    automatic_captions: Option<BTreeMap<String, Vec<RawSubtitle>>>,
     /// Si imagen y sonido van juntos, los datos están aquí mismo.
     #[serde(flatten)]
     single: Option<Format>,
@@ -299,6 +301,31 @@ struct RawSubtitle {
     name: Option<String>,
 }
 
+/// Final del código del idioma en el que se habla.
+const ORIGINAL: &str = "-orig";
+
+/// `Spanish (Latin America)` → `Español (Latin America)`.
+fn in_spanish(name: &str) -> String {
+    const NAMES: [(&str, &str); 12] = [
+        ("Spanish", "Español"),
+        ("English", "Inglés"),
+        ("Portuguese", "Portugués"),
+        ("French", "Francés"),
+        ("German", "Alemán"),
+        ("Italian", "Italiano"),
+        ("Japanese", "Japonés"),
+        ("Korean", "Coreano"),
+        ("Chinese", "Chino"),
+        ("Russian", "Ruso"),
+        ("Arabic", "Árabe"),
+        ("Hindi", "Hindi"),
+    ];
+    NAMES
+        .iter()
+        .find_map(|(english, spanish)| Some(format!("{spanish}{}", name.strip_prefix(english)?)))
+        .unwrap_or_else(|| name.to_owned())
+}
+
 fn parse(json: &[u8]) -> Option<Media> {
     let info: Info = serde_json::from_slice(json).ok()?;
     let formats = match info.requested_formats {
@@ -309,19 +336,36 @@ fn parse(json: &[u8]) -> Option<Media> {
     if info.is_live == Some(true) || !formats.iter().all(direct) {
         return None;
     }
-    let subtitles = info
+    let subtitle = |language: &str, raw: RawSubtitle| {
+        Some(Subtitle {
+            url: raw.url.filter(|url| url.starts_with("https://"))?,
+            name: in_spanish(raw.name.as_deref().unwrap_or(language)),
+            format: raw.ext,
+            language: language.to_owned(),
+        })
+    };
+    let mut subtitles: Vec<Subtitle> = info
         .requested_subtitles
         .unwrap_or_default()
         .into_iter()
-        .filter_map(|(language, subtitle)| {
-            Some(Subtitle {
-                url: subtitle.url.filter(|url| url.starts_with("https://"))?,
-                name: subtitle.name.unwrap_or_else(|| language.clone()),
-                format: subtitle.ext,
-                language,
-            })
-        })
+        .filter_map(|(language, raw)| subtitle(&language, raw))
         .collect();
+    // De los automáticos solo sirve el del idioma en el que se habla: YouTube
+    // rechaza las descargas de las traducciones (error 429).
+    let automatic = info.automatic_captions.unwrap_or_default();
+    let original = automatic.into_iter().find_map(|(language, formats)| {
+        Some((language.strip_suffix(ORIGINAL)?.to_owned(), formats))
+    });
+    if let Some((language, formats)) = original
+        && !subtitles
+            .iter()
+            .any(|known| known.language.split('-').next() == Some(&language))
+        && let Some(raw) = formats.into_iter().find(|raw| raw.ext == "srt")
+        && let Some(mut found) = subtitle(&language, raw)
+    {
+        found.name = format!("{} (automáticos)", found.name.replace(" (Original)", ""));
+        subtitles.push(found);
+    }
     Some(Media {
         user_agent: formats[0].http_headers.get("User-Agent").cloned(),
         available_at: formats
@@ -360,6 +404,38 @@ mod tests {
 
         let single = br#"{"url":"https://v","protocol":"https","requested_subtitles":null}"#;
         assert_eq!(parse(single).unwrap().streams, ["https://v"]);
+    }
+
+    #[test]
+    fn completa_con_subtitulos_automaticos() {
+        let names = |requested: &str| {
+            let auto = |code: &str, name: &str| {
+                format!(
+                    r#""{code}":[{{"ext":"vtt","url":"https://v"}},{{"ext":"srt","url":"https://{code}","name":"{name}"}}]"#
+                )
+            };
+            let json = format!(
+                r#"{{"url":"https://v","protocol":"https","requested_subtitles":{requested},
+                "automatic_captions":{{{},{},{},{}}}}}"#,
+                auto("en", "English"),
+                auto("en-orig", "English (Original)"),
+                auto("es", "Spanish"),
+                auto("fr", "French"),
+            );
+            let subtitles = parse(json.as_bytes()).unwrap().subtitles;
+            subtitles.into_iter().map(|s| s.name).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names("null"),
+            ["Inglés (automáticos)"],
+            "las traducciones no se pueden descargar"
+        );
+        assert_eq!(
+            names(r#"{"es-419":{"ext":"srt","url":"https://m","name":"Spanish (Latin America)"}}"#),
+            ["Español (Latin America)", "Inglés (automáticos)"]
+        );
+        let english = r#"{"en-GB":{"ext":"srt","url":"https://m","name":"English"}}"#;
+        assert_eq!(names(english), ["Inglés"]);
     }
 
     #[test]

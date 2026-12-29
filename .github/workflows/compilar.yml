@@ -1,0 +1,84 @@
+# Comprueba Fastube y crea `fastube.exe` con cada cambio.
+# Al subir una etiqueta como `v1.1.0`, además lo publica en «Releases».
+name: Compilar
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # La misma versión con la que se desarrolla, para que los avisos no cambien solos.
+  RUST: "1.100.1"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  extractor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: extractor
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: extractor/package-lock.json
+      - run: npm ci
+      - run: npm test
+      # `fastube.exe` lleva dentro el archivo empaquetado: tiene que estar al día.
+      - run: npm run build && git diff --exit-code dist
+
+  comprobar:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install $env:RUST --profile minimal --component clippy,rustfmt; rustup default $env:RUST
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets --all-features -- -D warnings
+      # Las que usan la red o abren mpv se pasan a mano: YouTube suele bloquear estos equipos.
+      - run: cargo test --locked
+
+  ejecutable:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install $env:RUST --profile minimal; rustup default $env:RUST
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo build --locked --release
+      - uses: actions/upload-artifact@v7
+        with:
+          name: fastube
+          path: target/release/fastube.exe
+          if-no-files-found: error
+
+  publicar:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [extractor, comprobar, ejecutable]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: fastube
+      - run: gh release create "$TAG" fastube.exe --title "Fastube ${TAG#v}" --generate-notes
+        env:
+          TAG: ${{ github.ref_name }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}

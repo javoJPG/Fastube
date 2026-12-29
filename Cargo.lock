@@ -561,9 +561,11 @@ dependencies = [
 
 [[package]]
 name = "fastube"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
+ "base64",
  "directories",
+ "getrandom 0.4.4",
  "iced",
  "iced_test",
  "image",
@@ -571,7 +573,9 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "sha2",
  "tokio",
+ "windows-sys 0.61.2",
  "winresource",
 ]
 

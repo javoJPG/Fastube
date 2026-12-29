@@ -156,6 +156,21 @@ impl<T: Entry> Collection<T> {
         self.revision += 1;
     }
 
+    pub fn get(&self, id: &T::Id) -> Option<&T> {
+        let known = self.ids.contains(id);
+        self.items.iter().find(|item| known && item.id() == id)
+    }
+
+    /// Lo cambia sin moverlo de sitio, si está.
+    pub fn edit(&mut self, id: &T::Id, change: impl FnOnce(&mut T)) {
+        if self.ids.contains(id)
+            && let Some(item) = self.items.iter_mut().find(|item| item.id() == id)
+        {
+            change(item);
+            self.revision += 1;
+        }
+    }
+
     pub fn remove(&mut self, id: &T::Id) {
         if self.ids.remove(id) {
             self.items.retain(|item| item.id() != id);
@@ -271,6 +286,7 @@ mod tests {
             title: format!("Título {id} 🎵"),
             channel_id: None,
             channel_name: None,
+            channel_avatar: None,
             duration_s: Some(1),
             published_text: Some("5y ago".into()),
             views_text: Some("1 view".into()),

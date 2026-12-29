@@ -39133,6 +39133,7 @@ function mapVideo(v) {
     title,
     channel_id: v.author?.id || null,
     channel_name: v.author?.name || null,
+    channel_avatar: v.author?.thumbnails?.[0]?.url || null,
     // En los directos YouTube.js no da una duración útil.
     duration_s: v.duration?.seconds > 0 ? v.duration.seconds : null,
     published_text: v.published?.text || null,
@@ -39157,6 +39158,31 @@ function mapLockup(v) {
     // Van de mayor a menor; en la búsqueda, al revés.
     thumbnail: v.content_image?.image?.[0]?.url ?? null
   };
+}
+function mapMix(data) {
+  const contents = data?.contents?.twoColumnWatchNextResults?.playlist?.playlist?.contents ?? [];
+  const videos = contents.map((c) => c.playlistPanelVideoRenderer).filter((v) => v?.videoId && textOf(v.title)).map((v) => {
+    const author = v.shortBylineText?.runs?.[0];
+    return {
+      id: v.videoId,
+      title: textOf(v.title),
+      channel_id: author?.navigationEndpoint?.browseEndpoint?.browseId ?? null,
+      channel_name: author?.text ?? null,
+      duration_s: parseDuration(textOf(v.lengthText) ?? ""),
+      published_text: null,
+      views_text: null,
+      // Van de menor a mayor.
+      thumbnail: v.thumbnail?.thumbnails?.at(-1)?.url ?? null
+    };
+  });
+  const id = videos.at(-1)?.id;
+  return { videos, end: id ? { id, offset: contents.length } : null };
+}
+function textOf(field) {
+  return field?.simpleText ?? field?.runs?.map((run2) => run2.text).join("") ?? null;
+}
+function channelAvatar(data) {
+  return data?.metadata?.channelMetadataRenderer?.avatar?.thumbnails?.at(-1)?.url ?? null;
 }
 function parseDuration(text2) {
   if (!/^\d+(:\d\d){1,2}$/.test(text2)) return null;
@@ -39186,7 +39212,17 @@ var OldNodeError = class extends Error {
 };
 var NotFoundError = class extends Error {
 };
-var FIELDS = { search: "query", search_more: "token", suggest: "query", channel: "ids", channel_more: "token" };
+var FIELDS = {
+  search: "query",
+  search_more: "token",
+  search_many: "queries",
+  suggest: "query",
+  channel: "ids",
+  channel_more: "token",
+  mixes: "seeds",
+  mix_more: "token"
+};
+var LISTS = { ids: (id) => /^UC[\w-]{22}$/.test(id), queries: isText, seeds: (id) => /^[\w-]{11}$/.test(id) };
 function parseRequest(text2) {
   let req;
   try {
@@ -39197,18 +39233,21 @@ function parseRequest(text2) {
   if (req?.v !== 1) throw new RequestError("versi\xF3n de petici\xF3n no admitida");
   const field = Object.hasOwn(FIELDS, req.op) ? FIELDS[req.op] : null;
   if (!field) throw new RequestError("operaci\xF3n desconocida");
-  const valid = field === "ids" ? areChannels(req.ids) : typeof req[field] === "string" && req[field].trim();
+  const value = req[field];
+  const each = LISTS[field];
+  const valid = each ? Array.isArray(value) && value.length > 0 && value.every(each) : isText(value);
+  if (req.op === "mix_more" && !/^[\w-]{11} [\w-]{11} \d+$/.test(value)) throw new RequestError("token no v\xE1lido");
   if (!valid) throw new RequestError(`falta ${field} o no es v\xE1lido`);
   return req;
 }
-function areChannels(ids) {
-  return Array.isArray(ids) && ids.length > 0 && ids.every((id) => /^UC[\w-]{22}$/.test(id));
+function isText(value) {
+  return typeof value === "string" && value.trim() !== "";
 }
 
 // src/main.mjs
 console.log = console.info = console.debug = console.error;
 var VIDEOS_TAB = "EgZ2aWRlb3PyBgQKAjoA";
-var CHANNELS_AT_ONCE = 4;
+var AT_ONCE = 4;
 var operations = {
   async search(yt, { query }) {
     return searchPage(await yt.search(query, { type: "video" }));
@@ -39217,12 +39256,36 @@ var operations = {
     const response = await yt.actions.execute("/search", { continuation: token });
     return searchPage(new youtube_exports.Search(yt.actions, response));
   },
+  /** Una línea por búsqueda, como en `channel`. */
+  async search_many(yt, { queries }) {
+    await eachLimited(queries, AT_ONCE, async (query) => {
+      try {
+        send({ ok: true, query, ...await operations.search(yt, { query }) });
+      } catch (e) {
+        send({ query, ...failure(e) });
+      }
+    });
+  },
+  /** El mix que YouTube hace a partir de cada vídeo, una línea por cada uno. */
+  async mixes(yt, { seeds }) {
+    await eachLimited(seeds, AT_ONCE, async (seed) => {
+      try {
+        send({ ok: true, seed, ...await mixPage(yt, seed, seed, 0) });
+      } catch (e) {
+        send({ seed, ...failure(e) });
+      }
+    });
+  },
+  async mix_more(yt, { token }) {
+    const [seed, last, index] = token.split(" ");
+    return mixPage(yt, seed, last, Number(index));
+  },
   async suggest(yt, { query }) {
     return { suggestions: await yt.getSearchSuggestions(query) };
   },
   /** Una línea por canal, según llegan: el fallo de uno no afecta a los demás. */
   async channel(yt, { ids }) {
-    await eachLimited(ids, CHANNELS_AT_ONCE, async (id) => {
+    await eachLimited(ids, AT_ONCE, async (id) => {
       try {
         send({ ok: true, id, ...await channelPage(yt, id) });
       } catch (e) {
@@ -39242,7 +39305,13 @@ async function channelPage(yt, id) {
   if (alert && !data.contents) throw new NotFoundError(alert.text?.simpleText ?? "canal no disponible");
   const memo = parser_exports.parseResponse(data).contents_memo;
   const tab = memo?.getType(nodes_exports.Tab).find((t) => t.selected);
-  return tab?.title === "Videos" ? gridPage(memo) : { videos: [], next: null };
+  const found = tab?.title === "Videos" ? gridPage(memo) : { videos: [], next: null };
+  return { ...found, avatar: channelAvatar(data) };
+}
+async function mixPage(yt, seed, last, index) {
+  const { data } = await yt.actions.execute("/next", { videoId: last, playlistId: `RD${seed}`, playlistIndex: index });
+  const { videos, end } = mapMix(data);
+  return { videos, next: end && end.id !== last ? `${seed} ${end.id} ${index + end.offset}` : null };
 }
 function searchPage(result) {
   return page([...result.videos].map(mapVideo), result.memo);

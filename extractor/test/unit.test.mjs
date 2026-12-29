@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { eachLimited, errorKind, mapLockup, mapVideo, NotFoundError, parseRequest, RequestError } from '../src/map.mjs';
+import { eachLimited, errorKind, mapLockup, mapMix, mapVideo, NotFoundError, parseRequest, RequestError } from '../src/map.mjs';
 
 test('convierte un vídeo completo', () => {
   const v = mapVideo({
@@ -9,7 +9,7 @@ test('convierte un vídeo completo', () => {
     thumbnails: [{ url: 'a' }, { url: 'b' }],
   });
   assert.deepEqual(v, {
-    id: '5C_HPTJg5ek', title: 'Rust', channel_id: 'UC1', channel_name: 'Fireship',
+    id: '5C_HPTJg5ek', title: 'Rust', channel_id: 'UC1', channel_name: 'Fireship', channel_avatar: null,
     duration_s: 149, published_text: '5y ago', views_text: '2 views', thumbnail: 'b',
   });
 });
@@ -33,10 +33,29 @@ test('clasifica los errores', () => {
 test('rechaza peticiones no válidas', () => {
   for (const bad of ['', '{', 'null', '{"v":2}', '{"v":1,"op":"x"}', '{"v":1,"op":"search","query":" "}',
     '{"v":1,"op":"search_more","query":"x"}', '{"v":1,"op":"toString"}',
+    '{"v":1,"op":"mixes","seeds":["x"]}', '{"v":1,"op":"mix_more","token":"a b 1"}',
+    '{"v":1,"op":"search_many","queries":[]}', '{"v":1,"op":"search_many","queries":["a"," "]}', '{"v":1,"op":"search_many","queries":"a"}',
     '{"v":1,"op":"channel","ids":[]}', '{"v":1,"op":"channel","ids":["xx"]}', '{"v":1,"op":"channel","ids":"UCsBjURrPoezykLs9EqgamOA"}']) {
     assert.throws(() => parseRequest(bad), RequestError);
   }
   assert.equal(parseRequest('{"v":1,"op":"search","query":"ñ"}').query, 'ñ');
+  assert.deepEqual(parseRequest('{"v":1,"op":"search_many","queries":["a","b"]}').queries, ['a', 'b']);
+});
+
+test('convierte un mix', () => {
+  const video = (videoId, title) => ({ playlistPanelVideoRenderer: {
+    videoId, title: { simpleText: title }, lengthText: { simpleText: '3:24' },
+    shortBylineText: { runs: [{ text: 'ROMA', navigationEndpoint: { browseEndpoint: { browseId: 'UC1' } } }] },
+    thumbnail: { thumbnails: [{ url: 'chica' }, { url: 'grande' }] },
+  } });
+  const contents = [video('a', 'A'), video('b', 'B'), { otra: {} }];
+  const mix = mapMix({ contents: { twoColumnWatchNextResults: { playlist: { playlist: { contents } } } } });
+  assert.deepEqual(mix.end, { id: 'b', offset: 3 });
+  assert.deepEqual(mix.videos[0], {
+    id: 'a', title: 'A', channel_id: 'UC1', channel_name: 'ROMA', duration_s: 204,
+    published_text: null, views_text: null, thumbnail: 'grande',
+  });
+  assert.deepEqual(mapMix({}), { videos: [], end: null });
 });
 
 const lockup = (parts, badges, extra) => ({

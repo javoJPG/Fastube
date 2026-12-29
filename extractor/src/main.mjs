@@ -4,11 +4,12 @@ console.log = console.info = console.debug = console.error;
 
 import { text } from 'node:stream/consumers';
 import { Innertube, Parser, YT, YTNodes } from 'youtubei.js';
-import { eachLimited, errorKind, mapLockup, mapVideo, NotFoundError, OldNodeError, parseRequest } from './map.mjs';
+import { eachLimited, errorKind, mapLockup, mapMix, mapVideo, channelAvatar, NotFoundError, OldNodeError, parseRequest } from './map.mjs';
 
 /** Pestaña «Vídeos» de un canal, los más recientes primero. */
 const VIDEOS_TAB = 'EgZ2aWRlb3PyBgQKAjoA';
-const CHANNELS_AT_ONCE = 4;
+/** Canales o búsquedas que se piden a la vez. */
+const AT_ONCE = 4;
 
 const operations = {
   async search(yt, { query }) {
@@ -18,12 +19,36 @@ const operations = {
     const response = await yt.actions.execute('/search', { continuation: token });
     return searchPage(new YT.Search(yt.actions, response));
   },
+  /** Una línea por búsqueda, como en `channel`. */
+  async search_many(yt, { queries }) {
+    await eachLimited(queries, AT_ONCE, async (query) => {
+      try {
+        send({ ok: true, query, ...(await operations.search(yt, { query })) });
+      } catch (e) {
+        send({ query, ...failure(e) });
+      }
+    });
+  },
+  /** El mix que YouTube hace a partir de cada vídeo, una línea por cada uno. */
+  async mixes(yt, { seeds }) {
+    await eachLimited(seeds, AT_ONCE, async (seed) => {
+      try {
+        send({ ok: true, seed, ...(await mixPage(yt, seed, seed, 0)) });
+      } catch (e) {
+        send({ seed, ...failure(e) });
+      }
+    });
+  },
+  async mix_more(yt, { token }) {
+    const [seed, last, index] = token.split(' ');
+    return mixPage(yt, seed, last, Number(index));
+  },
   async suggest(yt, { query }) {
     return { suggestions: await yt.getSearchSuggestions(query) };
   },
   /** Una línea por canal, según llegan: el fallo de uno no afecta a los demás. */
   async channel(yt, { ids }) {
-    await eachLimited(ids, CHANNELS_AT_ONCE, async (id) => {
+    await eachLimited(ids, AT_ONCE, async (id) => {
       try {
         send({ ok: true, id, ...(await channelPage(yt, id)) });
       } catch (e) {
@@ -45,7 +70,15 @@ async function channelPage(yt, id) {
   const memo = Parser.parseResponse(data).contents_memo;
   // Sin pestaña «Vídeos», YouTube responde con la portada, que mezcla otras cosas.
   const tab = memo?.getType(YTNodes.Tab).find((t) => t.selected);
-  return tab?.title === 'Videos' ? gridPage(memo) : { videos: [], next: null };
+  const found = tab?.title === 'Videos' ? gridPage(memo) : { videos: [], next: null };
+  return { ...found, avatar: channelAvatar(data) };
+}
+
+/** Un mix no tiene final: se sigue pidiendo desde su último vídeo. */
+async function mixPage(yt, seed, last, index) {
+  const { data } = await yt.actions.execute('/next', { videoId: last, playlistId: `RD${seed}`, playlistIndex: index });
+  const { videos, end } = mapMix(data);
+  return { videos, next: end && end.id !== last ? `${seed} ${end.id} ${index + end.offset}` : null };
 }
 
 function searchPage(result) {

@@ -4,23 +4,29 @@ use iced::widget::{column, grid, responsive, scrollable, space};
 use iced::{Element, Fill};
 
 use super::video_card::{self, Card, video_card};
+use super::{SCROLLBAR, theme};
 use crate::app::Message;
 
 pub const LIST: &str = "list";
-const SCROLLBAR: f32 = 18.0;
 /// Filas de más, por encima y por debajo de lo que se ve.
 const EXTRA_ROWS: usize = 1;
+
+/// Aviso para las listas que no son una rejilla.
+pub fn scrolled(viewport: scrollable::Viewport) -> Message {
+    Message::Scrolled(viewport.absolute_offset().y, 0..usize::MAX)
+}
 
 /// Rejilla que solo construye las tarjetas a la vista: con miles de vídeos
 /// cuesta lo mismo que con veinte.
 pub fn video_grid<'a>(
     total: usize,
     offset: f32,
+    min_width: f32,
     card: impl Fn(usize) -> Card<'a> + 'a,
     footer: impl Fn() -> Element<'a, Message> + 'a,
 ) -> Element<'a, Message> {
     responsive(move |size| {
-        let (columns, width, height) = video_card::layout(size.width - SCROLLBAR);
+        let (columns, width, height) = video_card::layout(size.width - SCROLLBAR, min_width);
         let row = height + video_card::GAP;
         let rows = total.div_ceil(columns);
         let window = move |offset: f32| visible_rows(offset, size.height, row, rows);
@@ -44,6 +50,7 @@ pub fn video_grid<'a>(
                 let visible = window(offset);
                 Message::Scrolled(offset, visible.start * columns..visible.end * columns)
             })
+            .style(theme::scroll)
             .height(Fill)
             .spacing(8)
             .into()

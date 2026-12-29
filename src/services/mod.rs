@@ -1,3 +1,5 @@
+pub mod google;
+pub mod native;
 pub mod player;
 pub mod resolver;
 pub mod thumbnails;

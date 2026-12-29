@@ -167,6 +167,7 @@ mod tests {
                     name: format!("Canal {n}"),
                 },
                 at: 0,
+                avatar: None,
             })
             .collect()
     }
@@ -180,13 +181,18 @@ mod tests {
                 title: (*title).to_owned(),
                 channel_id: None,
                 channel_name: None,
+                channel_avatar: None,
                 duration_s: None,
                 published_text: age.map(str::to_owned),
                 views_text: None,
                 thumbnail: None,
             })
             .collect();
-        Page { videos, next: None }
+        Page {
+            videos,
+            next: None,
+            avatar: None,
+        }
     }
 
     fn titles(news: &News) -> String {
