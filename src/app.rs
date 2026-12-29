@@ -1,9 +1,10 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use iced::futures::channel::mpsc::{UnboundedSender, unbounded};
 use iced::widget::image::Handle as Picture;
 use iced::widget::scrollable::AbsoluteOffset;
 use iced::widget::{
@@ -14,9 +15,11 @@ use lru::LruCache;
 
 use crate::error::Error;
 use crate::models::{Channel, ChannelId, Saved, Subscription, Video, VideoId, time_ago};
+use crate::services::player::{Command, Load, Quality};
 use crate::services::youtube::Page;
 use crate::services::{player, thumbnails, youtube};
 use crate::storage::{self, Collection, Entry};
+use crate::ui::player_bar::player_bar;
 use crate::ui::sidebar::sidebar;
 use crate::ui::suggestions::suggestions;
 use crate::ui::theme;
@@ -88,9 +91,17 @@ struct State {
     suggest_task: Option<task::Handle>,
     thumbnails: Thumbnails,
     scroll: Scroll,
+    /// `mpv` abierto; al quitarlo de aquí se cierra.
+    player: Option<Player>,
+    /// Número del último `mpv`, para ignorar los avisos de los anteriores.
+    player_id: u64,
     playback: Option<Playback>,
-    play_id: u64,
-    play_task: Option<task::Handle>,
+    /// Número del último vídeo pedido a `mpv`.
+    load_id: u64,
+    quality: Quality,
+    /// Vídeos que se verán a continuación.
+    queue: VecDeque<Video>,
+    show_queue: bool,
 }
 
 /// De dónde sale una lista de vídeos que se pide por páginas.
@@ -166,14 +177,24 @@ struct Scroll {
     moving: Option<task::Handle>,
 }
 
-struct Playback {
-    video: Video,
-    status: PlaybackStatus,
+struct Player {
+    commands: UnboundedSender<Command>,
+    _task: task::Handle,
 }
 
-enum PlaybackStatus {
+pub struct Playback {
+    pub video: Video,
+    load: u64,
+    /// Segundo en el que se pidió empezar.
+    start: u32,
+    pub state: PlaybackState,
+    /// Segundo elegido mientras se arrastra la barra de progreso.
+    pub seeking: Option<u32>,
+}
+
+pub enum PlaybackState {
     Opening,
-    Playing,
+    Playing(player::Status),
     Failed(Error),
 }
 
@@ -209,7 +230,17 @@ pub enum Message {
     NoticeClosed,
     CloseRequested,
     Play(Video),
+    /// Pasa al siguiente de la cola.
+    PlayNext,
     Player(u64, player::Event),
+    TogglePause,
+    /// Se está arrastrando la barra de progreso.
+    Seeking(u32),
+    SeekReleased,
+    QualityChosen(Quality),
+    ToggleQueued(Video),
+    ClearQueue,
+    ShowQueue(bool),
 }
 
 pub fn run() -> iced::Result {
@@ -434,40 +465,163 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
             }
             Task::none()
         }
-        Message::Play(video) => {
-            state.play_id += 1;
-            let id = state.play_id;
-            let (task, handle) = Task::run(player::play(video.id.clone()), move |event| {
-                Message::Player(id, event)
-            })
-            .abortable();
-            state.play_task = Some(handle.abort_on_drop());
-            state.playback = Some(Playback {
-                video,
-                status: PlaybackStatus::Opening,
-            });
-            task
-        }
-        Message::Player(id, event) => {
-            if id == state.play_id
-                && let Some(playback) = &mut state.playback
-            {
-                match event {
-                    player::Event::Playing => {
-                        playback.status = PlaybackStatus::Playing;
-                        state
-                            .history
-                            .put(Saved::new(&playback.video, storage::now()));
-                        return save(&state.history);
-                    }
-                    player::Event::Closed(Ok(())) => state.playback = None,
-                    player::Event::Closed(Err(error)) => {
-                        playback.status = PlaybackStatus::Failed(error);
-                    }
-                }
+        Message::Play(video) => play(state, video, 0),
+        Message::PlayNext => play_next(state),
+        Message::Player(id, event) if id == state.player_id => player_event(state, event),
+        Message::Player(..) => Task::none(),
+        Message::TogglePause => {
+            if let Some(status) = state.playing() {
+                status.paused = !status.paused;
+                let paused = status.paused;
+                state.tell(Command::Pause(paused));
             }
             Task::none()
         }
+        Message::Seeking(second) => {
+            if let Some(playback) = &mut state.playback {
+                playback.seeking = Some(second);
+            }
+            Task::none()
+        }
+        Message::SeekReleased => {
+            let second = state.playback.as_mut().and_then(|p| p.seeking.take());
+            if let (Some(second), Some(status)) = (second, state.playing()) {
+                // Sin esperar a `mpv`, para que la barra no vuelva atrás.
+                status.position = second;
+                state.tell(Command::Seek(second));
+            }
+            Task::none()
+        }
+        Message::QualityChosen(quality) => {
+            if quality == state.quality {
+                return Task::none();
+            }
+            state.quality = quality;
+            // Hay que volver a abrir el vídeo; sigue por donde iba.
+            let Some(playback) = &state.playback else {
+                return Task::none();
+            };
+            let start = match &playback.state {
+                PlaybackState::Playing(status) => status.position,
+                PlaybackState::Opening => playback.start,
+                PlaybackState::Failed(_) => return Task::none(),
+            };
+            let video = playback.video.clone();
+            play(state, video, start)
+        }
+        Message::ToggleQueued(video) => {
+            let total = state.queue.len();
+            state.queue.retain(|queued| queued.id != video.id);
+            if state.queue.len() == total {
+                state.queue.push_back(video);
+            }
+            Task::none()
+        }
+        Message::ClearQueue => {
+            state.queue.clear();
+            Task::none()
+        }
+        Message::ShowQueue(show) => {
+            state.show_queue = show;
+            Task::none()
+        }
+    }
+}
+
+impl State {
+    fn playing(&mut self) -> Option<&mut player::Status> {
+        match &mut self.playback.as_mut()?.state {
+            PlaybackState::Playing(status) => Some(status),
+            _ => None,
+        }
+    }
+
+    /// Devuelve `false` si no hay ningún `mpv` que pueda recibirla.
+    fn tell(&self, command: Command) -> bool {
+        self.player
+            .as_ref()
+            .is_some_and(|player| player.commands.unbounded_send(command).is_ok())
+    }
+}
+
+/// Reproduce el vídeo en el `mpv` abierto, o abre uno.
+fn play(state: &mut State, video: Video, start: u32) -> Task<Message> {
+    state.load_id += 1;
+    let load = Load::new(state.load_id, &video, state.quality, start);
+    state.playback = Some(Playback {
+        video,
+        load: state.load_id,
+        start,
+        state: PlaybackState::Opening,
+        seeking: None,
+    });
+    let load = Command::Load(load);
+    if state.tell(load.clone()) {
+        return Task::none();
+    }
+    let (commands, receiver) = unbounded();
+    // El otro extremo está justo encima: no puede fallar.
+    let _ = commands.unbounded_send(load);
+    state.player_id += 1;
+    let id = state.player_id;
+    let (task, handle) = Task::run(player::open(receiver), move |event| {
+        Message::Player(id, event)
+    })
+    .abortable();
+    state.player = Some(Player {
+        commands,
+        _task: handle.abort_on_drop(),
+    });
+    task
+}
+
+fn play_next(state: &mut State) -> Task<Message> {
+    match state.queue.pop_front() {
+        Some(video) => play(state, video, 0),
+        None => {
+            state.player = None;
+            state.playback = None;
+            Task::none()
+        }
+    }
+}
+
+fn player_event(state: &mut State, event: player::Event) -> Task<Message> {
+    let Some(playback) = &mut state.playback else {
+        return Task::none();
+    };
+    match event {
+        player::Event::Playing(load) if load == playback.load => {
+            playback.state = PlaybackState::Playing(player::Status {
+                position: playback.start,
+                ..player::Status::default()
+            });
+            let saved = Saved::new(&playback.video, storage::now());
+            state.history.put(saved);
+            save(&state.history)
+        }
+        player::Event::Status(load, status) if load == playback.load => {
+            playback.state = PlaybackState::Playing(status);
+            Task::none()
+        }
+        player::Event::Ended(load, result) if load == playback.load => match result {
+            Ok(()) => play_next(state),
+            Err(error) => {
+                playback.state = PlaybackState::Failed(error);
+                state.player = None;
+                Task::none()
+            }
+        },
+        player::Event::Closed(result) => {
+            state.player = None;
+            match result {
+                Ok(()) => state.playback = None,
+                Err(error) => playback.state = PlaybackState::Failed(error),
+            }
+            Task::none()
+        }
+        // De un vídeo anterior.
+        _ => Task::none(),
     }
 }
 
@@ -708,8 +862,13 @@ fn view(state: &State) -> Element<'_, Message> {
         Screen::History => history_screen(state),
     };
     let mut page = column![main];
-    if let Some(playback) = &state.playback {
-        page = page.push(bar(playback_bar(playback)));
+    if state.playback.is_some() || !state.queue.is_empty() {
+        page = page.push(bar(player_bar(
+            state.playback.as_ref(),
+            &state.queue,
+            state.show_queue,
+            state.quality,
+        )));
     }
     if !state.notices.is_empty() {
         let notice = row![
@@ -937,6 +1096,7 @@ fn card<'a>(state: &'a State, video: &'a Video, details: String) -> Card<'a> {
         thumbnail: state.thumbnails.ready.peek(&video.id),
         details,
         favorite: state.favorites.contains(&video.id),
+        queued: state.queue.iter().any(|queued| queued.id == video.id),
         removable: state.screen == Screen::History,
         moving: state.scroll.moving.is_some(),
     }
@@ -990,23 +1150,6 @@ fn load_more_footer(list: &List, source: Source) -> Element<'_, Message> {
         .into(),
     };
     container(content).center_x(Fill).padding(16).into()
-}
-
-fn playback_bar(playback: &Playback) -> Element<'_, Message> {
-    let status = match &playback.status {
-        PlaybackStatus::Opening => text("Abriendo vídeo… Puede tardar unos segundos."),
-        PlaybackStatus::Playing => text("Reproduciendo"),
-        PlaybackStatus::Failed(error) => text(error.to_string()).style(text::danger),
-    };
-    let info = column![text(&playback.video.title), status.size(13)]
-        .spacing(2)
-        .width(Fill);
-    let mut content = row![info].spacing(16).align_y(Center);
-    if let PlaybackStatus::Failed(_) = playback.status {
-        content = content
-            .push(button("Reintentar").on_press_with(|| Message::Play(playback.video.clone())));
-    }
-    content.into()
 }
 
 #[cfg(test)]
@@ -1103,22 +1246,121 @@ mod tests {
         assert!(matches!(state.search.results, Results::Loading));
     }
 
+    /// Aviso del `mpv` abierto, como si llegara de verdad.
+    fn mpv(state: &mut State, event: player::Event) {
+        let id = state.player_id;
+        send(state, Message::Player(id, event));
+    }
+
+    fn status(position: u32, paused: bool) -> player::Status {
+        player::Status {
+            position,
+            duration: Some(100),
+            paused,
+            buffering: false,
+        }
+    }
+
+    fn current(state: &State) -> &str {
+        state.playback.as_ref().map_or("", |p| &p.video.title)
+    }
+
+    fn named(title: &str) -> Video {
+        Video {
+            id: VideoId::try_from(format!("{title:_<11}")).unwrap(),
+            title: title.to_owned(),
+            ..video()
+        }
+    }
+
     #[test]
-    fn el_cierre_del_video_anterior_no_afecta_al_nuevo() {
+    fn cambia_de_video_en_el_mismo_mpv() {
         let mut state = State::default();
-        send(&mut state, Message::Play(video()));
-        send(&mut state, Message::Play(video()));
+        // Al descartar la tarea se cerraría `mpv`.
+        let _mpv = update(&mut state, Message::Play(named("a")));
+        mpv(&mut state, player::Event::Playing(1));
+        send(&mut state, Message::Play(named("b")));
+        assert_eq!(state.player_id, 1, "no se abre otro");
+        // Avisos atrasados del primero.
+        mpv(&mut state, player::Event::Status(1, status(9, false)));
+        mpv(&mut state, player::Event::Ended(1, Ok(())));
+        let playback = state.playback.as_ref().unwrap();
+        assert!(matches!(playback.state, PlaybackState::Opening));
+        assert_eq!(current(&state), "b");
+    }
+
+    #[test]
+    fn cerrar_mpv_a_mano_quita_la_barra_y_conserva_la_cola() {
+        let mut state = State::default();
+        send(&mut state, Message::Play(named("a")));
+        send(&mut state, Message::ToggleQueued(named("b")));
+        mpv(&mut state, player::Event::Playing(1));
+        mpv(&mut state, player::Event::Closed(Ok(())));
+        assert!(state.playback.is_none() && state.player.is_none());
+        assert_eq!(state.queue.len(), 1);
+        send(&mut state, Message::PlayNext);
+        assert_eq!((state.player_id, current(&state)), (2, "b"));
+        // El cierre del anterior llega tarde.
         send(
             &mut state,
             Message::Player(1, player::Event::Closed(Ok(()))),
         );
-        assert!(state.playback.is_some());
-        send(&mut state, Message::Player(2, player::Event::Playing));
-        send(
-            &mut state,
-            Message::Player(2, player::Event::Closed(Ok(()))),
-        );
+        assert_eq!(current(&state), "b");
+    }
+
+    #[test]
+    fn la_cola_sigue_sola_y_se_para_si_algo_falla() {
+        let mut state = State::default();
+        send(&mut state, Message::Play(named("a")));
+        for title in ["b", "c", "d", "c"] {
+            send(&mut state, Message::ToggleQueued(named(title)));
+        }
+        assert_eq!(state.queue.len(), 2, "la segunda vez lo quita");
+        mpv(&mut state, player::Event::Playing(1));
+        mpv(&mut state, player::Event::Ended(1, Ok(())));
+        assert_eq!(current(&state), "b");
+        mpv(&mut state, player::Event::Ended(2, Err(Error::Network)));
+        let playback = state.playback.as_ref().unwrap();
+        assert!(matches!(playback.state, PlaybackState::Failed(_)));
+        assert!(state.player.is_none(), "no deja una ventana vacía");
+        send(&mut state, Message::PlayNext);
+        assert_eq!(current(&state), "d");
+        mpv(&mut state, player::Event::Ended(3, Ok(())));
+        assert!(state.playback.is_none() && state.player.is_none());
+    }
+
+    #[test]
+    fn los_controles_no_esperan_a_mpv() {
+        let mut state = State::default();
+        send(&mut state, Message::TogglePause);
+        send(&mut state, Message::SeekReleased);
+        send(&mut state, Message::Play(named("a")));
+        send(&mut state, Message::TogglePause);
+        mpv(&mut state, player::Event::Playing(1));
+        mpv(&mut state, player::Event::Status(1, status(5, false)));
+        send(&mut state, Message::TogglePause);
+        assert_eq!(state.playing().copied(), Some(status(5, true)));
+        send(&mut state, Message::Seeking(40));
+        mpv(&mut state, player::Event::Status(1, status(6, true)));
+        assert_eq!(state.playback.as_ref().unwrap().seeking, Some(40));
+        send(&mut state, Message::SeekReleased);
+        assert_eq!(state.playing().copied(), Some(status(40, true)));
+    }
+
+    #[test]
+    fn cambiar_la_calidad_sigue_por_donde_iba() {
+        let mut state = State::default();
+        send(&mut state, Message::QualityChosen(Quality::ALL[5]));
         assert!(state.playback.is_none());
+        // Al descartar la tarea se cerraría `mpv`.
+        let _mpv = update(&mut state, Message::Play(named("a")));
+        mpv(&mut state, player::Event::Playing(1));
+        mpv(&mut state, player::Event::Status(1, status(70, false)));
+        send(&mut state, Message::QualityChosen(Quality::ALL[0]));
+        // Otro cambio antes de que se abra no pierde la posición.
+        send(&mut state, Message::QualityChosen(Quality::ALL[1]));
+        assert_eq!((state.load_id, state.player_id), (3, 1));
+        assert_eq!(state.playback.as_ref().unwrap().start, 70);
     }
 
     #[test]
@@ -1219,7 +1461,7 @@ mod tests {
         };
         send(&mut state, Message::Play(video()));
         assert!(state.history.items().is_empty());
-        send(&mut state, Message::Player(1, player::Event::Playing));
+        send(&mut state, Message::Player(1, player::Event::Playing(1)));
         assert_eq!(state.history.items().len(), 1);
         send(&mut state, Message::AskClearHistory(true));
         assert_eq!(state.history.items().len(), 1, "falta confirmar");
@@ -1332,7 +1574,7 @@ mod tests {
         use iced_test::emulator::{Event, Mode};
         use iced_test::{Emulator, Instruction};
 
-        use super::*;
+        use super::application;
         use crate::services::CREATE_NO_WINDOW;
 
         struct App<P: iced::Program + 'static> {
@@ -1420,16 +1662,44 @@ mod tests {
 
             assert!(app.run("click \"Rust in 100 Seconds\""));
             app.wait_for("Abriendo vídeo… Puede tardar unos segundos.", 1);
-            app.wait_for("Reproduciendo", 40);
+            app.wait_for("Pausar", 40);
+            app.wait_for("Reproduciendo", 1);
             let first = players();
             assert_eq!(first.len(), 1);
+            assert!(app.run("click \"Pausar\""));
+            app.wait_for("En pausa", 1);
+            app.wait_for("Seguir", 1);
 
             assert!(app.run("click \"Rust in 100 Seconds\""));
             app.wait_for("Abriendo vídeo… Puede tardar unos segundos.", 1);
             std::thread::sleep(Duration::from_secs(1));
             let second = players();
-            assert_eq!(second.len(), 1, "solo puede haber un mpv");
-            assert_ne!(first, second);
+            assert_eq!(first, second, "es el mismo mpv");
+
+            // Cola: el botón de la primera tarjeta, y al siguiente.
+            assert!(app.run("click \"+\""));
+            app.wait_for("Cola (1)", 1);
+            assert!(app.run("click \"Cola (1)\""));
+            app.wait_for("Vaciar", 1);
+            assert!(app.run("click \"Siguiente\""));
+            app.wait_for("Cola (0)", 1);
+            app.wait_for("Pausar", 40);
+            assert_eq!(first, players(), "sigue siendo el mismo mpv");
+
+            // Cerrar `mpv` desde su ventana no deja nada colgado.
+            let close = Command::new("taskkill")
+                .args(["/PID", &first[0]])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
+            assert!(close.unwrap().status.success());
+            let start = Instant::now();
+            while app.run("expect \"Pausar\"") {
+                assert!(start.elapsed() < Duration::from_secs(8), "sigue la barra");
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            assert!(players().is_empty());
+            assert!(app.run("click \"Rust in 100 Seconds\""));
+            app.wait_for("Abriendo vídeo… Puede tardar unos segundos.", 1);
 
             assert!(app.run("click \"☆\""));
             app.wait_for("★", 1);

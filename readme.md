@@ -243,12 +243,14 @@ Los archivos se crean en la fase que los necesita, no todos al principio.
 * Las tarjetas no usan `clip`: cada recorte es una capa más que `tiny-skia` repasa.
 
 **Reproductor**
-* `mpv` se abre en su propia ventana; Fastube la controla con `--input-ipc-server=\\.\pipe\fastube-<pid>`.
-* Una sola instancia de `mpv`. Por ahora, elegir otro vídeo cierra la anterior y abre una nueva; en la fase 5 se enviará con `loadfile`.
+* `mpv` se abre en su propia ventana; Fastube la controla con `--input-ipc-server=\\.\pipe\fastube-<pid>-<n>`, con un mensaje JSON por línea.
+* Una sola instancia de `mpv`, abierta con `--idle=yes`. Elegir otro vídeo se lo envía con `loadfile`; al acabar el último de la cola se cierra.
+* `mpv` numera cada `loadfile`. Con ese número se ignoran los avisos atrasados del vídeo anterior.
+* La cola la lleva Fastube, no `mpv`. Dura hasta cerrar Fastube, y si un vídeo falla se para para no gastarla entera.
 * Al cerrar Fastube se cierra `mpv`.
-* El inicio se detecta con `--term-playing-msg`, que `mpv` solo escribe si `--msg-level` incluye `term-msg=info`.
+* El inicio se detecta con el aviso `playback-restart`, y el motivo de un fallo llega por el mismo canal con `request_log_messages`.
 * Argumentos base: `--hwdec=auto-safe`, `--force-window=immediate`, `--ytdl-raw-options=js-runtimes=node`.
-* Calidad mediante `--ytdl-format`, por ejemplo `bv*[height<=1080]+ba/b[height<=1080]`.
+* Calidad mediante la opción `ytdl-format` de cada `loadfile`, por ejemplo `bv*[height<=1080]+ba/b[height<=1080]`. Cambiarla vuelve a abrir el vídeo por donde iba. Aún no se guarda: se hará con los ajustes de la fase 6.
 * Los argumentos se pasan por separado con `Command`, sin shell, y la URL se construye a partir de un ID validado.
 * Si falta `mpv`, `yt-dlp` o Node 22 o superior, se muestra un aviso con el comando de instalación. Ajustes permite indicar sus rutas.
 
@@ -317,19 +319,21 @@ Cada fase termina con la aplicación funcionando. No se empieza la siguiente sin
 * Un canal que falla conserva los vídeos que ya se tenían de él.
 
 ### Fase 5: Control del reproductor
-- [ ] IPC con `mpv`: pausa, progreso, cola y calidad.
-- [ ] `player_bar.rs`.
+- [x] IPC con `mpv`: pausa, progreso, cola y calidad.
+- [x] `player_bar.rs`.
 
 **Hecho cuando:** la barra refleja el estado real de `mpv` y cerrarlo a mano no deja la aplicación colgada.
 
+**Comprobado el 2026-12-29:** ambas cosas, con vídeos reales. `mpv` abre su canal en unos 0,3 s y sigue siendo el mismo proceso al cambiar de vídeo. Cada vídeo tarda aún 12–13 s en empezar.
+
 ### Fase 6: Cierre
-- [ ] Ajustes, icono, manifiesto y compilación *release* sin consola.
+- [ ] Ajustes (rutas y calidad), icono, manifiesto y compilación *release* sin consola.
 - [ ] Repetir las mediciones de la sección 1.
 
 **Hecho cuando:** `fastube.exe` se abre con doble clic y cumple los objetivos.
 
 ### Pruebas
-* Unitarias: lectura de respuestas del extractor (incluidas incompletas o dañadas), fechas relativas, validación de IDs, argumentos de `mpv`, lectura y escritura de JSON.
+* Unitarias: lectura de respuestas del extractor (incluidas incompletas o dañadas), fechas relativas, validación de IDs, mensajes de `mpv`, lectura y escritura de JSON.
 * De red: marcadas con `#[ignore]` y ejecutadas aparte, para detectar si YouTube ha cambiado.
 * Completa: `iced_test` maneja la aplicación real (escribe, pulsa y reproduce) y comprueba que no quedan procesos.
 * En cada fase: `cargo fmt --check`, `cargo clippy -- -D warnings` y `cargo test`.

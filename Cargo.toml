@@ -10,7 +10,7 @@ medir = []
 
 [dependencies]
 iced = { version = "0.14", default-features = false, features = ["tiny-skia", "crisp", "web-colors", "tokio", "image-without-codecs"] }
-tokio = { version = "1", features = ["io-util", "process", "rt", "sync", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "webp"] }
 lru = "0.19"
@@ -20,7 +20,6 @@ directories = "6"
 
 [dev-dependencies]
 iced_test = "0.14"
-tokio = { version = "1", features = ["macros"] }
 
 [profile.release]
 lto = "thin"

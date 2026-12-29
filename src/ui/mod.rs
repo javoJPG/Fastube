@@ -1,3 +1,4 @@
+pub mod player_bar;
 pub mod sidebar;
 pub mod suggestions;
 pub mod theme;

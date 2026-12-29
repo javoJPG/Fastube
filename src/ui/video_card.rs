@@ -13,7 +13,8 @@ const TITLE_SIZE: f32 = 15.0;
 const LINE: f32 = 1.3;
 /// Dos líneas de título, canal, detalles y los huecos entre ellos.
 const TEXT_HEIGHT: f32 = 2.0 * TITLE_SIZE * LINE + 2.0 * SMALL_SIZE * LINE + 14.0;
-const ICON: f32 = 26.0;
+/// Caben tres junto al texto.
+const ICON: f32 = 25.0;
 const SMALL_SIZE: f32 = 12.5;
 /// Distancia a la que se empieza a cargar una tarjeta antes de que se vea.
 const ANTICIPATE: Pixels = Pixels(300.0);
@@ -39,6 +40,7 @@ pub struct Card<'a> {
     /// Última línea: vistas y fecha, o cuándo se vio.
     pub details: String,
     pub favorite: bool,
+    pub queued: bool,
     /// Muestra el botón que quita el vídeo del historial.
     pub removable: bool,
     /// La lista se está desplazando.
@@ -51,6 +53,7 @@ pub fn video_card(card: Card<'_>, width: f32) -> Element<'_, Message> {
         thumbnail,
         details,
         favorite,
+        queued,
         removable,
         moving,
     } = card;
@@ -125,7 +128,12 @@ pub fn video_card(card: Card<'_>, width: f32) -> Element<'_, Message> {
         favorite,
         Message::ToggleFavorite(video.clone()),
     );
-    let mut actions = column![star].spacing(4);
+    let queue = icon(
+        if queued { "✓" } else { "+" },
+        queued,
+        Message::ToggleQueued(video.clone()),
+    );
+    let mut actions = column![star, queue].spacing(1);
     if removable {
         actions = actions.push(icon(
             "✕",
