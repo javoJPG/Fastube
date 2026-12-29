@@ -1,30 +1,34 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use iced::widget::image::Handle as Picture;
+use iced::widget::scrollable::AbsoluteOffset;
 use iced::widget::{
-    button, center, column, container, grid, operation, responsive, row, scrollable, stack, text,
-    text_input,
+    button, center, column, container, operation, row, space, stack, text, text_input,
 };
-use iced::{Center, Element, Event, Fill, Subscription, Task, event, keyboard, task};
+use iced::{Center, Element, Event, Fill, Subscription, Task, event, keyboard, task, window};
 use lru::LruCache;
 
 use crate::error::Error;
-use crate::models::{Video, VideoId};
+use crate::models::{Saved, Video, VideoId, time_ago};
 use crate::services::youtube::Page;
 use crate::services::{player, thumbnails, youtube};
+use crate::storage::{self, Collection};
+use crate::ui::sidebar::sidebar;
 use crate::ui::suggestions::suggestions;
 use crate::ui::theme;
-use crate::ui::video_card::{self, video_card};
+use crate::ui::video_card::Card;
+use crate::ui::video_grid::{LIST, video_grid};
 
 #[cfg(feature = "medir")]
 pub mod medir;
 
 const SEARCH_INPUT: &str = "search";
-const RESULTS: &str = "results";
 const PAGE_PADDING: f32 = 16.0;
-const SEARCH_HEIGHT: f32 = 42.0;
+const HEADER_HEIGHT: f32 = 42.0;
 /// Miniaturas en memoria; el resto se vuelve a leer del disco.
 const MAX_THUMBNAILS: NonZeroUsize = NonZeroUsize::new(100).unwrap();
 const SUGGEST_DELAY: Duration = Duration::from_millis(300);
@@ -32,9 +36,36 @@ const SUGGEST_DELAY: Duration = Duration::from_millis(300);
 const SCROLL_END: Duration = Duration::from_millis(150);
 const SUGGEST_MIN_CHARS: usize = 2;
 const MAX_SUGGESTIONS: usize = 8;
+const MAX_HISTORY: usize = 5_000;
+const MAX_FAVORITES: usize = 5_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Screen {
+    #[default]
+    Search,
+    Favorites,
+    History,
+}
+
+impl Screen {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Search => "Buscar",
+            Self::Favorites => "Favoritos",
+            Self::History => "Historial",
+        }
+    }
+}
 
 #[derive(Default)]
 struct State {
+    screen: Screen,
+    history: Collection,
+    favorites: Collection,
+    /// Se ha pedido borrar el historial y falta confirmarlo.
+    confirm_clear: bool,
+    /// Problemas al leer o guardar los datos.
+    notices: Vec<String>,
     query: String,
     /// Último texto buscado, para reintentar aunque se haya editado el campo.
     submitted: String,
@@ -92,6 +123,8 @@ impl Default for Thumbnails {
 #[derive(Default)]
 struct Scroll {
     offset: f32,
+    /// Posición en la que se dejó cada pantalla.
+    saved: HashMap<Screen, f32>,
     /// Alterna para repintar de una vez; ver [`theme::page`].
     repaint: bool,
     /// Presente mientras dura el movimiento.
@@ -111,6 +144,7 @@ enum PlaybackStatus {
 
 #[derive(Debug, Clone)]
 pub enum Message {
+    Show(Screen),
     QueryChanged(String),
     Search,
     Retry,
@@ -121,53 +155,129 @@ pub enum Message {
     Suggested(String, Vec<String>),
     SuggestionChosen(String),
     SuggestionsDismissed,
-    Scrolled(f32),
+    /// Posición, y los vídeos que quedan a la vista.
+    Scrolled(f32, Range<usize>),
     ScrollStopped,
     CardShown(VideoId),
     CardHidden(VideoId),
     ThumbnailLoaded(VideoId, Option<Picture>),
+    ToggleFavorite(Video),
+    RemoveFromHistory(VideoId),
+    AskClearHistory(bool),
+    ClearHistory,
+    Saved(Result<(), String>),
+    NoticeClosed,
+    CloseRequested,
     Play(Video),
     Player(u64, player::Event),
 }
 
 pub fn run() -> iced::Result {
-    application().run()
+    application(storage::data_dir()).run()
 }
 
-fn application() -> iced::Application<impl iced::Program<State = State, Message = Message>> {
-    iced::application(boot, update, view)
+/// `data` es la carpeta de los datos del usuario; sin ella no se guarda nada.
+fn application(
+    data: Option<PathBuf>,
+) -> iced::Application<impl iced::Program<State = State, Message = Message>> {
+    iced::application(move || boot(data.as_deref()), update, view)
         .title("Fastube")
         .theme(|_: &State| theme::fastube())
         .style(|state, theme| theme::page(theme, state.scroll.repaint))
         .subscription(subscription)
         .window_size((1100.0, 720.0))
+        // Antes de salir se guarda lo que falte.
+        .exit_on_close_request(false)
 }
 
-fn boot() -> (State, Task<Message>) {
-    (
-        State::default(),
-        Task::batch([
-            operation::focus(SEARCH_INPUT),
-            Task::future(thumbnails::prune()).discard(),
-        ]),
-    )
+fn boot(data: Option<&Path>) -> (State, Task<Message>) {
+    let state = match data {
+        Some(dir) => {
+            let (history, history_notice) = Collection::open(dir, "history", MAX_HISTORY);
+            let (favorites, favorites_notice) = Collection::open(dir, "favorites", MAX_FAVORITES);
+            State {
+                history,
+                favorites,
+                notices: [history_notice, favorites_notice]
+                    .into_iter()
+                    .flatten()
+                    .collect(),
+                ..State::default()
+            }
+        }
+        None => State {
+            notices: vec!["No se encuentra tu carpeta de datos: no se guardará nada.".to_owned()],
+            ..State::default()
+        },
+    };
+    let tasks = Task::batch([
+        operation::focus(SEARCH_INPUT),
+        Task::future(thumbnails::prune()).discard(),
+    ]);
+    (state, tasks)
 }
 
 fn subscription(state: &State) -> Subscription<Message> {
+    let close = window::close_requests().map(|_| Message::CloseRequested);
     if state.suggestions.is_empty() {
-        return Subscription::none();
+        return close;
     }
-    event::listen_with(|event, _status, _window| match event {
+    let escape = event::listen_with(|event, _status, _window| match event {
         Event::Keyboard(keyboard::Event::KeyPressed {
             key: keyboard::Key::Named(keyboard::key::Named::Escape),
             ..
         }) => Some(Message::SuggestionsDismissed),
         _ => None,
-    })
+    });
+    Subscription::batch([close, escape])
 }
 
 fn update(state: &mut State, message: Message) -> Task<Message> {
     match message {
+        Message::Show(screen) => show(state, screen),
+        Message::ToggleFavorite(video) => {
+            if state.favorites.contains(&video.id) {
+                state.favorites.remove(&video.id);
+            } else {
+                state.favorites.put(&video, storage::now());
+            }
+            save(&state.favorites)
+        }
+        Message::RemoveFromHistory(id) => {
+            state.history.remove(&id);
+            save(&state.history)
+        }
+        Message::AskClearHistory(ask) => {
+            state.confirm_clear = ask;
+            Task::none()
+        }
+        Message::ClearHistory => {
+            state.confirm_clear = false;
+            state.history.clear();
+            save(&state.history)
+        }
+        Message::Saved(result) => {
+            if let Err(notice) = result
+                && !state.notices.contains(&notice)
+            {
+                state.notices.push(notice);
+            }
+            Task::none()
+        }
+        Message::NoticeClosed => {
+            state.notices.clear();
+            Task::none()
+        }
+        Message::CloseRequested => {
+            // Aquí sí se espera al disco: después ya no habrá otra ocasión.
+            for save in [&state.history, &state.favorites]
+                .into_iter()
+                .filter_map(Collection::pending)
+            {
+                let _ = save.run();
+            }
+            iced::exit()
+        }
         Message::QueryChanged(query) => {
             state.query = query;
             suggest(state)
@@ -223,10 +333,11 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
             }
             Task::none()
         }
-        Message::Scrolled(offset) => {
+        Message::Scrolled(offset, visible) => {
             if offset == state.scroll.offset {
                 return Task::none();
             }
+            cancel_hidden_thumbnails(state, visible);
             state.scroll.offset = offset;
             state.scroll.repaint = !state.scroll.repaint;
             let (task, handle) = Task::future(async {
@@ -273,7 +384,11 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
                 && let Some(playback) = &mut state.playback
             {
                 match event {
-                    player::Event::Playing => playback.status = PlaybackStatus::Playing,
+                    player::Event::Playing => {
+                        playback.status = PlaybackStatus::Playing;
+                        state.history.put(&playback.video, storage::now());
+                        return save(&state.history);
+                    }
                     player::Event::Closed(Ok(())) => state.playback = None,
                     player::Event::Closed(Err(error)) => {
                         playback.status = PlaybackStatus::Failed(error);
@@ -283,6 +398,42 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
             Task::none()
         }
     }
+}
+
+fn show(state: &mut State, screen: Screen) -> Task<Message> {
+    state.confirm_clear = false;
+    close_suggestions(state);
+    if screen == state.screen {
+        return Task::none();
+    }
+    let scroll = &mut state.scroll;
+    scroll.saved.insert(state.screen, scroll.offset);
+    scroll.offset = scroll.saved.get(&screen).copied().unwrap_or_default();
+    scroll.moving = None;
+    scroll.repaint = !scroll.repaint;
+    state.screen = screen;
+    // Las pantallas comparten la misma lista, así que hay que recolocarla.
+    let offset = AbsoluteOffset {
+        x: 0.0,
+        y: state.scroll.offset,
+    };
+    let scroll = operation::scroll_to(LIST, offset);
+    if screen == Screen::Search {
+        Task::batch([scroll, operation::focus(SEARCH_INPUT)])
+    } else {
+        scroll
+    }
+}
+
+/// Guarda los cambios en otro hilo.
+fn save(collection: &Collection) -> Task<Message> {
+    let Some(save) = collection.pending() else {
+        return Task::none();
+    };
+    Task::future(async {
+        let result = tokio::task::spawn_blocking(|| save.run()).await;
+        Message::Saved(result.unwrap_or_else(|e| Err(e.to_string())))
+    })
 }
 
 fn submit(state: &mut State) -> Task<Message> {
@@ -305,7 +456,8 @@ fn search(state: &mut State) -> Task<Message> {
     .abortable();
     state.search_task = Some(handle.abort_on_drop());
     state.results = Results::Loading;
-    state.scroll = Scroll::default();
+    state.scroll.offset = 0.0;
+    state.scroll.moving = None;
     task
 }
 
@@ -354,15 +506,12 @@ fn close_suggestions(state: &mut State) {
 }
 
 fn load_thumbnail(state: &mut State, id: VideoId) -> Task<Message> {
-    let Results::Loaded(list) = &state.results else {
-        return Task::none();
-    };
     // `get` la marca además como usada hace poco.
     if state.thumbnails.ready.get(&id).is_some() || state.thumbnails.loading.contains_key(&id) {
         return Task::none();
     }
-    let Some(url) = list
-        .videos
+    let videos = videos(state);
+    let Some(url) = videos
         .iter()
         .find(|video| video.id == id)
         .and_then(|video| video.thumbnail.clone())
@@ -378,16 +527,84 @@ fn load_thumbnail(state: &mut State, id: VideoId) -> Task<Message> {
     task
 }
 
+/// Los vídeos de la pantalla actual.
+fn videos(state: &State) -> Vec<&Video> {
+    fn saved(collection: &Collection) -> Vec<&Video> {
+        let items = collection.items().iter();
+        items.map(|saved| &saved.video).collect()
+    }
+    match (state.screen, &state.results) {
+        (Screen::Search, Results::Loaded(list)) => list.videos.iter().collect(),
+        (Screen::Search, _) => Vec::new(),
+        (Screen::Favorites, _) => saved(&state.favorites),
+        (Screen::History, _) => saved(&state.history),
+    }
+}
+
+/// Al pasar deprisa por la lista no hay que descargar todo lo que se cruza.
+fn cancel_hidden_thumbnails(state: &mut State, visible: Range<usize>) {
+    if state.thumbnails.loading.is_empty() {
+        return;
+    }
+    let videos = videos(state);
+    let visible = visible.start.min(videos.len())..visible.end.min(videos.len());
+    let keep: HashSet<VideoId> = videos[visible]
+        .iter()
+        .map(|video| video.id.clone())
+        .collect();
+    state.thumbnails.loading.retain(|id, _| keep.contains(id));
+}
+
 /// YouTube repite vídeos entre páginas, y a veces dentro de la misma.
 fn without_repeated(current: &[Video], new: Vec<Video>) -> Vec<Video> {
-    let mut seen: std::collections::HashSet<VideoId> =
-        current.iter().map(|video| video.id.clone()).collect();
+    let mut seen: HashSet<VideoId> = current.iter().map(|video| video.id.clone()).collect();
     new.into_iter()
         .filter(|video| seen.insert(video.id.clone()))
         .collect()
 }
 
 fn view(state: &State) -> Element<'_, Message> {
+    let main = match state.screen {
+        Screen::Search => search_screen(state),
+        Screen::Favorites => favorites_screen(state),
+        Screen::History => history_screen(state),
+    };
+    let mut page = column![main];
+    if let Some(playback) = &state.playback {
+        page = page.push(bar(playback_bar(playback)));
+    }
+    if !state.notices.is_empty() {
+        let notice = row![
+            text(state.notices.join("\n"))
+                .size(14)
+                .wrapping(text::Wrapping::WordOrGlyph)
+                .width(Fill),
+            button("Entendido").on_press(Message::NoticeClosed),
+        ]
+        .spacing(16)
+        .align_y(Center);
+        page = page.push(bar(notice.into()));
+    }
+    row![sidebar(state.screen), page].into()
+}
+
+/// Panel fijo al pie de la ventana.
+fn bar(content: Element<'_, Message>) -> Element<'_, Message> {
+    let panel = container(content)
+        .style(theme::panel)
+        .padding(12)
+        .width(Fill);
+    container(panel)
+        .padding(iced::Padding {
+            top: 0.0,
+            right: PAGE_PADDING,
+            bottom: PAGE_PADDING,
+            left: PAGE_PADDING,
+        })
+        .into()
+}
+
+fn search_screen(state: &State) -> Element<'_, Message> {
     let search_bar = row![
         text_input("Buscar en YouTube", &state.query)
             .id(SEARCH_INPUT)
@@ -399,28 +616,113 @@ fn view(state: &State) -> Element<'_, Message> {
             .on_press_maybe((!state.query.trim().is_empty()).then_some(Message::Search)),
     ]
     .spacing(8)
-    .height(SEARCH_HEIGHT);
+    .height(HEADER_HEIGHT);
 
-    let mut page = column![search_bar, results(state)]
-        .spacing(12)
-        .padding(PAGE_PADDING);
-    if let Some(playback) = &state.playback {
-        page = page.push(playback_bar(playback));
-    }
     // La segunda capa existe siempre: si no, el campo perdería el foco al salir.
     stack![
-        page,
-        suggestions(&state.suggestions, PAGE_PADDING, SEARCH_HEIGHT)
+        screen(search_bar.into(), results(state)),
+        suggestions(&state.suggestions, PAGE_PADDING, HEADER_HEIGHT)
     ]
     .into()
 }
 
+fn favorites_screen(state: &State) -> Element<'_, Message> {
+    let content = if state.favorites.items().is_empty() {
+        hint("Pulsa la estrella de un vídeo para guardarlo aquí.".to_owned())
+    } else {
+        saved_grid(state, state.favorites.items(), "Guardado")
+    };
+    screen(
+        title(Screen::Favorites, state.favorites.items().len()),
+        content,
+    )
+}
+
+fn history_screen(state: &State) -> Element<'_, Message> {
+    let total = state.history.items().len();
+    let mut header = row![title(Screen::History, total)]
+        .spacing(8)
+        .align_y(Center);
+    if state.confirm_clear {
+        header = header
+            .push(text("¿Borrar todo el historial? No se puede deshacer."))
+            .push(
+                button("Borrar todo")
+                    .style(button::danger)
+                    .on_press(Message::ClearHistory),
+            )
+            .push(
+                button("Cancelar")
+                    .style(theme::plain)
+                    .on_press(Message::AskClearHistory(false)),
+            );
+    } else if total > 0 {
+        header = header.push(
+            button("Borrar historial")
+                .style(theme::plain)
+                .on_press(Message::AskClearHistory(true)),
+        );
+    }
+    let content = if total == 0 {
+        hint("Los vídeos que veas aparecerán aquí.".to_owned())
+    } else {
+        saved_grid(state, state.history.items(), "Visto")
+    };
+    screen(header.height(HEADER_HEIGHT).into(), content)
+}
+
+fn screen<'a>(header: Element<'a, Message>, content: Element<'a, Message>) -> Element<'a, Message> {
+    column![header, content]
+        .spacing(12)
+        .padding(PAGE_PADDING)
+        .into()
+}
+
+fn title<'a>(screen: Screen, total: usize) -> Element<'a, Message> {
+    row![
+        text(screen.name()).size(22),
+        text(total.to_string()).size(15).style(theme::muted),
+        space().width(Fill)
+    ]
+    .spacing(10)
+    .height(HEADER_HEIGHT)
+    .align_y(Center)
+    .into()
+}
+
+fn hint<'a>(content: String) -> Element<'a, Message> {
+    center(text(content).style(theme::muted)).into()
+}
+
+fn saved_grid<'a>(state: &'a State, items: &'a [Saved], verb: &'a str) -> Element<'a, Message> {
+    let now = storage::now();
+    video_grid(
+        items.len(),
+        state.scroll.offset,
+        move |index| {
+            let saved = &items[index];
+            let details = format!("{verb} {}", time_ago(now.saturating_sub(saved.at)));
+            card(state, &saved.video, details)
+        },
+        || space().height(8).into(),
+    )
+}
+
+fn card<'a>(state: &'a State, video: &'a Video, details: String) -> Card<'a> {
+    Card {
+        video,
+        thumbnail: state.thumbnails.ready.peek(&video.id),
+        details,
+        favorite: state.favorites.contains(&video.id),
+        removable: state.screen == Screen::History,
+        moving: state.scroll.moving.is_some(),
+    }
+}
+
 fn results(state: &State) -> Element<'_, Message> {
     match &state.results {
-        Results::Idle => center(text("Busca un vídeo para empezar.").style(theme::muted)).into(),
-        Results::Loading => {
-            center(text(format!("Buscando «{}»…", state.submitted)).style(theme::muted)).into()
-        }
+        Results::Idle => hint("Busca un vídeo para empezar.".to_owned()),
+        Results::Loading => hint(format!("Buscando «{}»…", state.submitted)),
         Results::Failed(error) => center(
             column![
                 text(error.to_string()).center(),
@@ -431,37 +733,15 @@ fn results(state: &State) -> Element<'_, Message> {
         )
         .into(),
         Results::Loaded(list) if list.videos.is_empty() => {
-            center(text(format!("Sin resultados para «{}».", state.submitted))).into()
+            hint(format!("Sin resultados para «{}».", state.submitted))
         }
-        Results::Loaded(list) => video_grid(list, &state.thumbnails, state.scroll.moving.is_some()),
+        Results::Loaded(list) => video_grid(
+            list.videos.len(),
+            state.scroll.offset,
+            |index| card(state, &list.videos[index], list.videos[index].details()),
+            || load_more_footer(list),
+        ),
     }
-}
-
-fn video_grid<'a>(
-    list: &'a List,
-    thumbnails: &'a Thumbnails,
-    moving: bool,
-) -> Element<'a, Message> {
-    const SCROLLBAR: f32 = 18.0;
-    responsive(move |size| {
-        let (columns, width, height) = video_card::layout(size.width - SCROLLBAR);
-        let cards = grid(
-            list.videos
-                .iter()
-                .map(|video| video_card(video, thumbnails.ready.peek(&video.id), width, moving)),
-        )
-        .columns(columns)
-        .spacing(video_card::GAP)
-        .height(grid::aspect_ratio(width, height));
-
-        scrollable(column![cards, load_more_footer(list)].spacing(8))
-            .id(RESULTS)
-            .on_scroll(|viewport| Message::Scrolled(viewport.absolute_offset().y))
-            .height(Fill)
-            .spacing(8)
-            .into()
-    })
-    .into()
 }
 
 fn load_more_footer(list: &List) -> Element<'_, Message> {
@@ -497,11 +777,7 @@ fn playback_bar(playback: &Playback) -> Element<'_, Message> {
         content = content
             .push(button("Reintentar").on_press_with(|| Message::Play(playback.video.clone())));
     }
-    container(content)
-        .style(theme::panel)
-        .padding(12)
-        .width(Fill)
-        .into()
+    content.into()
 }
 
 #[cfg(test)]
@@ -688,16 +964,71 @@ mod tests {
     #[test]
     fn repinta_solo_si_la_lista_se_mueve() {
         let mut state = with_results(page(&["aaaaaaaaaaa"], None));
-        send(&mut state, Message::Scrolled(25.0));
+        send(&mut state, Message::Scrolled(25.0, 0..1));
         assert!(state.scroll.repaint && state.scroll.moving.is_some());
-        send(&mut state, Message::Scrolled(25.0));
+        send(&mut state, Message::Scrolled(25.0, 0..1));
         assert!(state.scroll.repaint, "un aviso repetido no repinta");
         send(&mut state, Message::ScrollStopped);
         assert!(!state.scroll.repaint && state.scroll.moving.is_none());
     }
 
+    #[test]
+    fn el_historial_guarda_solo_lo_que_se_llega_a_ver() {
+        let mut state = State {
+            history: Collection::in_memory(10),
+            ..State::default()
+        };
+        send(&mut state, Message::Play(video()));
+        assert!(state.history.items().is_empty());
+        send(&mut state, Message::Player(1, player::Event::Playing));
+        assert_eq!(state.history.items().len(), 1);
+        send(&mut state, Message::AskClearHistory(true));
+        assert_eq!(state.history.items().len(), 1, "falta confirmar");
+        send(&mut state, Message::Show(Screen::History));
+        assert!(!state.confirm_clear, "cambiar de pantalla cancela");
+        send(&mut state, Message::ClearHistory);
+        assert!(state.history.items().is_empty());
+    }
+
+    #[test]
+    fn la_estrella_pone_y_quita_el_favorito() {
+        let mut state = State {
+            favorites: Collection::in_memory(10),
+            ..State::default()
+        };
+        send(&mut state, Message::ToggleFavorite(video()));
+        assert!(state.favorites.contains(&video().id));
+        send(&mut state, Message::ToggleFavorite(video()));
+        assert!(state.favorites.items().is_empty());
+    }
+
+    #[test]
+    fn cada_pantalla_recuerda_su_posicion() {
+        let mut state = with_results(page(&["aaaaaaaaaaa"], None));
+        send(&mut state, Message::Scrolled(900.0, 0..1));
+        send(&mut state, Message::Show(Screen::Favorites));
+        assert_eq!(state.scroll.offset, 0.0);
+        send(&mut state, Message::Show(Screen::Search));
+        assert_eq!(state.scroll.offset, 900.0);
+        send(&mut state, Message::Search);
+        assert_eq!(state.scroll.offset, 0.0, "otra búsqueda empieza arriba");
+    }
+
+    #[test]
+    fn cancela_las_miniaturas_que_se_dejan_atras() {
+        let mut state = with_results(page(&["aaaaaaaaaaa", "bbbbbbbbbbb"], None));
+        let ids: Vec<_> = list(&state).videos.iter().map(|v| v.id.clone()).collect();
+        for id in &ids {
+            send(&mut state, Message::CardShown(id.clone()));
+        }
+        send(&mut state, Message::Scrolled(300.0, 1..9));
+        assert!(!state.thumbnails.loading.contains_key(&ids[0]));
+        assert!(state.thumbnails.loading.contains_key(&ids[1]));
+    }
+
     /// Maneja la aplicación entera, con sus tareas y procesos, pero sin ventana.
     mod completa {
+        use std::os::windows::process::CommandExt;
         use std::process::Command;
         use std::time::{Duration, Instant};
 
@@ -706,6 +1037,7 @@ mod tests {
         use iced_test::{Emulator, Instruction};
 
         use super::*;
+        use crate::services::CREATE_NO_WINDOW;
 
         struct App<P: iced::Program + 'static> {
             program: P,
@@ -765,6 +1097,7 @@ mod tests {
             );
             let output = Command::new("powershell")
                 .args(["-NoProfile", "-Command", &query])
+                .creation_flags(CREATE_NO_WINDOW)
                 .output()
                 .unwrap();
             String::from_utf8_lossy(&output.stdout)
@@ -776,7 +1109,9 @@ mod tests {
         #[test]
         #[ignore = "usa la red y abre mpv"]
         fn busca_reproduce_cambia_de_video_y_cierra() {
-            let mut app = App::start(application());
+            let data = std::env::temp_dir().join(format!("fastube-e2e-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&data);
+            let mut app = App::start(application(Some(data.clone())));
             assert!(app.run("click (300, 36)"));
             assert!(app.run("type \"rust in 100 secon\""));
             app.wait_for("rust in 100 seconds", 10);
@@ -800,9 +1135,32 @@ mod tests {
             assert_eq!(second.len(), 1, "solo puede haber un mpv");
             assert_ne!(first, second);
 
+            assert!(app.run("click \"☆\""));
+            app.wait_for("★", 1);
+            assert!(app.run("click \"Historial\""));
+            app.wait_for("Visto hace un momento", 1);
+            // Da tiempo a escribir en el otro hilo.
+            std::thread::sleep(Duration::from_secs(1));
+
             drop(app);
             std::thread::sleep(Duration::from_secs(1));
             assert!(players().is_empty(), "mpv debe cerrarse con Fastube");
+
+            // Otra sesión: todo sigue ahí.
+            let mut app = App::start(application(Some(data.clone())));
+            assert!(app.run("click \"Historial\""));
+            app.wait_for("Visto hace un momento", 1);
+            assert!(app.run("click \"Favoritos\""));
+            app.wait_for("Guardado hace un momento", 1);
+            assert!(app.run("click \"★\""));
+            app.wait_for("Pulsa la estrella de un vídeo para guardarlo aquí.", 1);
+            assert!(app.run("click \"Historial\""));
+            assert!(app.run("click \"Borrar historial\""));
+            app.wait_for("Borrar todo", 1);
+            assert!(app.run("click \"Borrar todo\""));
+            app.wait_for("Los vídeos que veas aparecerán aquí.", 1);
+            drop(app);
+            let _ = std::fs::remove_dir_all(&data);
         }
     }
 }

@@ -4,6 +4,7 @@ mod app;
 mod error;
 mod models;
 mod services;
+mod storage;
 mod ui;
 
 fn main() -> iced::Result {

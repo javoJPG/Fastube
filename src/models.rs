@@ -1,8 +1,8 @@
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// Identificador de YouTube ya validado: se puede usar para construir una URL.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize)]
-#[serde(try_from = "String")]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
 pub struct VideoId(String);
 
 impl VideoId {
@@ -14,6 +14,12 @@ impl VideoId {
     /// y YouTube sí en los ids, así que no sirve el id tal cual.
     pub fn file_stem(&self) -> String {
         self.0.bytes().map(|b| format!("{b:02x}")).collect()
+    }
+}
+
+impl From<VideoId> for String {
+    fn from(id: VideoId) -> Self {
+        id.0
     }
 }
 
@@ -29,7 +35,7 @@ impl TryFrom<String> for VideoId {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Video {
     pub id: VideoId,
     pub title: String,
@@ -51,6 +57,47 @@ impl Video {
             .collect::<Vec<_>>()
             .join(" · ")
     }
+}
+
+/// Un vídeo del historial o de favoritos.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Saved {
+    pub video: Video,
+    /// Cuándo se vio o se guardó, en segundos desde 1970.
+    pub at: u64,
+}
+
+impl Saved {
+    /// Las vistas y la fecha relativa se quedarían anticuadas, así que se omiten.
+    pub fn new(video: &Video, at: u64) -> Self {
+        Self {
+            video: Video {
+                published_text: None,
+                views_text: None,
+                ..video.clone()
+            },
+            at,
+        }
+    }
+}
+
+/// Tiempo transcurrido: `hace 3 horas`.
+pub fn time_ago(seconds: u64) -> String {
+    const UNITS: [(u64, &str, &str); 6] = [
+        (365 * 86_400, "año", "años"),
+        (30 * 86_400, "mes", "meses"),
+        (7 * 86_400, "semana", "semanas"),
+        (86_400, "día", "días"),
+        (3_600, "hora", "horas"),
+        (60, "minuto", "minutos"),
+    ];
+    UNITS.iter().find(|(size, ..)| seconds >= *size).map_or(
+        "hace un momento".to_owned(),
+        |(size, one, many)| {
+            let amount = seconds / size;
+            format!("hace {amount} {}", if amount == 1 { one } else { many })
+        },
+    )
 }
 
 /// `2,797,946 views` → `2,7 M de vistas`. Lo que no se reconoce se omite.
@@ -166,6 +213,20 @@ mod tests {
         }
         for unknown in ["", "ago", "5 ago ago", "Premieres 12/30/26", "3 eons ago"] {
             assert_eq!(translate_age(unknown), None, "{unknown}");
+        }
+    }
+
+    #[test]
+    fn cuenta_el_tiempo_pasado() {
+        for (seconds, expected) in [
+            (0, "hace un momento"),
+            (60, "hace 1 minuto"),
+            (7_200, "hace 2 horas"),
+            (86_400, "hace 1 día"),
+            (15 * 86_400, "hace 2 semanas"),
+            (800 * 86_400, "hace 2 años"),
+        ] {
+            assert_eq!(time_ago(seconds), expected);
         }
     }
 

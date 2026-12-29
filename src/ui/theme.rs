@@ -2,6 +2,7 @@ use iced::theme::Palette;
 use iced::widget::{button, container, text};
 use iced::{Color, Theme, border, color};
 
+const SIDEBAR: Color = color!(0x15181a);
 const SURFACE: Color = color!(0x1c1f22);
 const SURFACE_HOVER: Color = color!(0x262a2e);
 const MUTED: Color = color!(0x9aa3ab);
@@ -51,6 +52,34 @@ pub fn plain(theme: &Theme, status: button::Status) -> button::Style {
         border: border::rounded(8),
         ..button::Style::default()
     }
+}
+
+/// Entrada de la barra lateral.
+pub fn nav(theme: &Theme, status: button::Status, current: bool) -> button::Style {
+    let mut style = plain(theme, status);
+    if current {
+        style.background = Some(SURFACE_HOVER.into());
+        style.text_color = theme.palette().primary;
+    }
+    style
+}
+
+/// Botón pequeño sobre una tarjeta; `active` lo destaca.
+pub fn icon(theme: &Theme, status: button::Status, active: bool) -> button::Style {
+    let mut style = plain(theme, status);
+    style.text_color = if active {
+        theme.palette().warning
+    } else {
+        MUTED
+    };
+    if style.background.is_some() {
+        style.background = Some(SURFACE_HOVER.into());
+    }
+    style
+}
+
+pub fn sidebar(_theme: &Theme) -> container::Style {
+    container::background(SIDEBAR)
 }
 
 /// Fondo de una miniatura que aún no ha llegado.

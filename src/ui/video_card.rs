@@ -1,5 +1,5 @@
 use iced::widget::image::{FilterMethod, Handle};
-use iced::widget::{button, column, container, image, sensor, space, stack, text};
+use iced::widget::{button, column, container, image, row, sensor, space, stack, text};
 use iced::{ContentFit, Element, Fill, Pixels};
 
 use super::theme;
@@ -13,6 +13,7 @@ const TITLE_SIZE: f32 = 15.0;
 const LINE: f32 = 1.3;
 /// Dos líneas de título, canal, detalles y los huecos entre ellos.
 const TEXT_HEIGHT: f32 = 2.0 * TITLE_SIZE * LINE + 2.0 * SMALL_SIZE * LINE + 14.0;
+const ICON: f32 = 26.0;
 const SMALL_SIZE: f32 = 12.5;
 /// Distancia a la que se empieza a cargar una tarjeta antes de que se vea.
 const ANTICIPATE: Pixels = Pixels(300.0);
@@ -32,12 +33,27 @@ fn thumbnail_height(card: f32) -> f32 {
     (card - 2.0 * PADDING).max(0.0) * 9.0 / 16.0
 }
 
-pub fn video_card<'a>(
-    video: &'a Video,
-    thumbnail: Option<&Handle>,
-    width: f32,
-    moving: bool,
-) -> Element<'a, Message> {
+pub struct Card<'a> {
+    pub video: &'a Video,
+    pub thumbnail: Option<&'a Handle>,
+    /// Última línea: vistas y fecha, o cuándo se vio.
+    pub details: String,
+    pub favorite: bool,
+    /// Muestra el botón que quita el vídeo del historial.
+    pub removable: bool,
+    /// La lista se está desplazando.
+    pub moving: bool,
+}
+
+pub fn video_card(card: Card<'_>, width: f32) -> Element<'_, Message> {
+    let Card {
+        video,
+        thumbnail,
+        details,
+        favorite,
+        removable,
+        moving,
+    } = card;
     let picture: Element<'_, Message> = match thumbnail {
         Some(handle) => image(handle)
             .width(Fill)
@@ -82,16 +98,45 @@ pub fn video_card<'a>(
     let info = column![
         line(video.title.clone(), TITLE_SIZE, 2.0),
         line(channel, SMALL_SIZE, 1.0).style(theme::muted),
-        line(video.details(), SMALL_SIZE, 1.0).style(theme::muted),
+        line(details, SMALL_SIZE, 1.0).style(theme::muted),
     ]
-    .spacing(3);
+    .spacing(3)
+    .width(Fill);
 
-    let card = button(column![container(picture).height(thumbnail_height(width)), info].spacing(8))
-        .style(theme::plain)
-        .padding(PADDING)
-        .width(Fill)
-        .height(Fill)
-        .on_press_with(|| Message::Play(video.clone()));
+    let icon = |symbol, active, message| {
+        button(text(symbol).size(17).center())
+            .style(move |theme, status| theme::icon(theme, status, active))
+            .padding(0)
+            .width(ICON)
+            .height(ICON)
+            .on_press(message)
+    };
+    let star = icon(
+        if favorite { "★" } else { "☆" },
+        favorite,
+        Message::ToggleFavorite(video.clone()),
+    );
+    let mut actions = column![star].spacing(4);
+    if removable {
+        actions = actions.push(icon(
+            "✕",
+            false,
+            Message::RemoveFromHistory(video.id.clone()),
+        ));
+    }
+
+    let card = button(
+        column![
+            container(picture).height(thumbnail_height(width)),
+            row![info, actions].spacing(6)
+        ]
+        .spacing(8),
+    )
+    .style(theme::plain)
+    .padding(PADDING)
+    .width(Fill)
+    .height(Fill)
+    .on_press_with(|| Message::Play(video.clone()));
 
     // Solo se cargan las miniaturas de las tarjetas a la vista.
     sensor(card)

@@ -1,12 +1,16 @@
 //! Mide la ventana real con más de 100 resultados:
 //! `cargo run --release --features medir -- medir`
+//!
+//! Con `medir historial` mide el historial lleno.
 
+use std::os::windows::process::CommandExt;
 use std::process::Command;
 use std::time::Instant;
 
 use iced::widget::scrollable::AbsoluteOffset;
 
 use super::*;
+use crate::services::CREATE_NO_WINDOW;
 
 #[derive(Debug, Clone)]
 enum Step {
@@ -42,8 +46,8 @@ fn step(run: &mut Run, step: Step) -> Task<Step> {
             };
             // Con la rueda, el aviso llega antes de dibujar; aquí se imita.
             Task::batch([
-                update(&mut run.state, Message::Scrolled(y)).map(Step::App),
-                operation::scroll_to(RESULTS, AbsoluteOffset { x: 0.0, y }),
+                update(&mut run.state, Message::Scrolled(y, 0..usize::MAX)).map(Step::App),
+                operation::scroll_to(LIST, AbsoluteOffset { x: 0.0, y }),
             ])
         }
     }
@@ -76,12 +80,10 @@ fn report(run: &Run) {
     );
     let ram = Command::new("powershell")
         .args(["-NoProfile", "-Command", &query])
+        .creation_flags(CREATE_NO_WINDOW)
         .output()
         .unwrap();
-    let Results::Loaded(List { videos, .. }) = &run.state.results else {
-        return;
-    };
-    let videos = videos.len();
+    let videos = videos(&run.state).len();
     let (still, moving) = run.frames[WARM_UP..].split_at(STILL);
     println!(
         "{videos} vídeos, {} miniaturas en memoria\n\
@@ -93,6 +95,23 @@ fn report(run: &Run) {
         summary(still),
         String::from_utf8_lossy(&ram.stdout).trim()
     );
+}
+
+/// Historial lleno: arriba los vídeos reales y debajo otros inventados.
+fn history(videos: &[Video]) -> Collection {
+    let mut history = Collection::in_memory(MAX_HISTORY);
+    for n in 0..MAX_HISTORY - videos.len() {
+        let video = Video {
+            id: VideoId::try_from(format!("{n:011}")).unwrap(),
+            thumbnail: None,
+            ..videos[n % videos.len()].clone()
+        };
+        history.put(&video, n as u64);
+    }
+    for video in videos.iter().rev() {
+        history.put(video, storage::now());
+    }
+    history
 }
 
 pub fn run() -> iced::Result {
@@ -111,16 +130,23 @@ pub fn run() -> iced::Result {
         }
         videos
     });
-    let boot = move || Run {
-        state: State {
-            results: Results::Loaded(List {
+    let full_history = std::env::args().nth(2).as_deref() == Some("historial");
+    let boot = move || {
+        let mut state = State::default();
+        if full_history {
+            state.screen = Screen::History;
+            state.history = history(&videos);
+        } else {
+            state.results = Results::Loaded(List {
                 videos: videos.clone(),
                 next: None,
                 more: More::Idle,
-            }),
-            ..State::default()
-        },
-        frames: Vec::new(),
+            });
+        }
+        Run {
+            state,
+            frames: Vec::new(),
+        }
     };
     iced::application(boot, step, show)
         .theme(|_: &Run| theme::fastube())

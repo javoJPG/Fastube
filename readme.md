@@ -47,6 +47,7 @@ El primer ajuste está explicado en `ui/theme.rs` (`page`). Para repetir la medi
 
 ```powershell
 cargo run --release --features medir -- medir
+cargo run --release --features medir -- medir historial
 ```
 
 ---
@@ -87,7 +88,7 @@ winget install --id yt-dlp.yt-dlp -e --skip-dependencies
 | Imágenes | `image` 0.25 | Decodificar y reducir las miniaturas antes de pasarlas a `iced` |
 | Caché en memoria | `lru` 0.19 | Límite fijo de miniaturas |
 | Reproductor | `mpv` + `yt-dlp` | Procesos externos. `mpv` se controla por named pipe |
-| Persistencia | `serde`, `serde_json`, `tempfile` | JSON con escritura atómica |
+| Persistencia | `serde`, `serde_json` | JSON con escritura atómica |
 | Rutas | `directories` 6 | Datos en `%APPDATA%`, caché en `%LOCALAPPDATA%` |
 | Icono y manifiesto | `winresource` 0.1 | Dependencia de compilación |
 
@@ -213,6 +214,7 @@ Fastube/
         ├── theme.rs
         ├── sidebar.rs
         ├── suggestions.rs
+        ├── video_grid.rs    # Rejilla que solo construye las tarjetas a la vista
         ├── video_card.rs
         └── player_bar.rs    # Título actual, pausa, calidad y cola
 ```
@@ -248,9 +250,12 @@ Los archivos se crean en la fase que los necesita, no todos al principio.
 **Datos**
 * `%APPDATA%\Fastube\`: `config.json`, `history.json`, `favorites.json`, `subscriptions.json`.
 * `%LOCALAPPDATA%\Fastube\`: miniaturas y el extractor copiado desde `fastube.exe`.
-* Cada JSON lleva `version` para poder migrarlo. Se escribe en un temporal de la misma carpeta y luego se reemplaza.
-* Si un JSON está dañado, se renombra a `.bak` y se empieza vacío; nunca se sobrescribe sin copia.
-* El historial guarda como máximo 5.000 entradas.
+* Con la variable `FASTUBE_DATA_DIR` se usa otra carpeta de datos, útil para hacer pruebas.
+* Cada JSON lleva `version` para poder migrarlo. Se escribe en un temporal de la misma carpeta, se espera a que esté en el disco y luego se reemplaza.
+* Se guarda en otro hilo tras cada cambio, y al cerrar se guarda lo que falte.
+* Si un JSON está dañado, se copia a `.bak`, se conserva lo que se entienda y se avisa; nunca se sobrescribe sin copia. Si no se puede leer o copiar, no se escribe nada en él.
+* El historial y los favoritos guardan como máximo 5.000 entradas cada uno. Un vídeo entra en el historial cuando empieza a reproducirse.
+* No se guardan las vistas ni la antigüedad del vídeo, porque se quedarían anticuadas.
 
 **Privacidad**
 * No hay cuenta ni telemetría, pero YouTube sigue viendo la IP y las peticiones. Las suscripciones y el historial no salen del equipo.
@@ -289,9 +294,11 @@ Cada fase termina con la aplicación funcionando. No se empieza la siguiente sin
 **Comprobado el 2026-12-29:** 114 vídeos, 12,6 ms por fotograma en movimiento (unos 79 FPS) y 46 MB de RAM.
 
 ### Fase 3: Datos locales
-- [ ] `repository.rs`, historial, favoritos y barra lateral.
+- [x] `repository.rs`, historial, favoritos y barra lateral.
 
 **Hecho cuando:** los datos sobreviven a cerrar la aplicación y un JSON dañado no la rompe.
+
+**Comprobado el 2026-12-29:** ambas cosas. Con 5.000 vídeos en el historial la lista va igual que con 100: 11,6 ms por fotograma y 39 MB de RAM.
 
 ### Fase 4: Canales y suscripciones
 - [ ] Operación `channel`, página de canal y suscripción local.

@@ -11,9 +11,10 @@ use tokio::process::Command;
 use tokio::time::timeout;
 
 use super::tools::Tools;
-use super::{CREATE_NO_WINDOW, cache_dir, write_atomic};
+use super::{CREATE_NO_WINDOW, cache_dir};
 use crate::error::{Error, Tool};
 use crate::models::Video;
+use crate::storage::write_atomic;
 
 const EXTRACTOR: &[u8] = include_bytes!("../../extractor/dist/extractor.mjs");
 const TIMEOUT: Duration = Duration::from_secs(15);

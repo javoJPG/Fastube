@@ -11,8 +11,9 @@ use reqwest::{Client, Url};
 use tokio::sync::Semaphore;
 use tokio::task::spawn_blocking;
 
-use super::{cache_dir, write_atomic};
+use super::cache_dir;
 use crate::models::VideoId;
+use crate::storage::write_atomic;
 
 const MAX_DOWNLOADS: usize = 6;
 const MAX_BYTES: usize = 2 * 1024 * 1024;
