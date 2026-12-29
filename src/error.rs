@@ -32,6 +32,7 @@ pub enum Error {
     OldNode,
     Network,
     Blocked,
+    ChannelNotFound,
     Timeout,
     /// El extractor falló o respondió algo que no se entiende.
     Extractor(String),
@@ -54,6 +55,7 @@ impl fmt::Display for Error {
                 f,
                 "YouTube ha rechazado la petición. Espera unos minutos y reinténtalo."
             ),
+            Self::ChannelNotFound => write!(f, "Este canal ya no está disponible."),
             Self::Timeout => write!(f, "YouTube tarda demasiado en responder."),
             Self::Extractor(detail) => {
                 write!(f, "No se pudo leer la respuesta de YouTube.\n{detail}")

@@ -54,6 +54,24 @@ pub fn plain(theme: &Theme, status: button::Status) -> button::Style {
     }
 }
 
+/// Botón para una acción secundaria.
+pub fn outlined(theme: &Theme, status: button::Status) -> button::Style {
+    let style = plain(theme, status);
+    button::Style {
+        border: style.border.width(1).color(MUTED),
+        ..style
+    }
+}
+
+/// Texto que lleva a otra pantalla.
+pub fn link(theme: &Theme, status: button::Status) -> button::Style {
+    let active = matches!(status, button::Status::Hovered | button::Status::Pressed);
+    button::Style {
+        text_color: if active { theme.palette().text } else { MUTED },
+        ..button::Style::default()
+    }
+}
+
 /// Entrada de la barra lateral.
 pub fn nav(theme: &Theme, status: button::Status, current: bool) -> button::Style {
     let mut style = plain(theme, status);

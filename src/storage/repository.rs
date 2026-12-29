@@ -1,23 +1,31 @@
-//! Listas de vídeos guardadas en JSON.
+//! Listas guardadas en JSON: historial, favoritos y suscripciones.
 
 use std::collections::HashSet;
+use std::hash::Hash;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 use std::{fs, mem};
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use super::write_durable;
-use crate::models::{Saved, Video, VideoId};
 
 const VERSION: u32 = 1;
 
+/// Lo que se puede guardar en una [`Collection`].
+pub trait Entry: Clone + Serialize + DeserializeOwned {
+    type Id: Clone + Eq + Hash;
+
+    fn id(&self) -> &Self::Id;
+}
+
 #[derive(Serialize)]
-struct Document<'a> {
+struct Document<'a, T> {
     version: u32,
-    items: &'a [Saved],
+    items: &'a [T],
 }
 
 #[derive(Deserialize)]
@@ -26,11 +34,10 @@ struct RawDocument {
     items: Vec<serde_json::Value>,
 }
 
-/// Vídeos sin repetir, del más reciente al más antiguo.
-#[derive(Default)]
-pub struct Collection {
-    items: Vec<Saved>,
-    ids: HashSet<VideoId>,
+/// Elementos sin repetir, del más reciente al más antiguo.
+pub struct Collection<T: Entry> {
+    items: Vec<T>,
+    ids: HashSet<T::Id>,
     limit: usize,
     /// Aumenta con cada cambio.
     revision: u64,
@@ -46,13 +53,25 @@ struct File {
 }
 
 /// Una escritura pendiente. Si ya se escribió algo más nuevo, no hace nada.
-pub struct Save {
-    items: Vec<Saved>,
+pub struct Save<T> {
+    items: Vec<T>,
     revision: u64,
     file: File,
 }
 
-impl Collection {
+impl<T: Entry> Default for Collection<T> {
+    fn default() -> Self {
+        Self {
+            items: Vec::new(),
+            ids: HashSet::new(),
+            limit: 0,
+            revision: 0,
+            file: None,
+        }
+    }
+}
+
+impl<T: Entry> Collection<T> {
     /// Abre `dir/name.json`. Si hubo algún problema devuelve también un aviso
     /// para el usuario. Nunca se pierde un archivo que no se entiende: antes de
     /// sustituirlo se aparta una copia.
@@ -80,9 +99,9 @@ impl Collection {
         };
 
         let (items, damaged) = parse(&bytes);
-        for saved in items {
-            if collection.ids.insert(saved.video.id.clone()) {
-                collection.items.push(saved);
+        for item in items {
+            if collection.ids.insert(T::id(&item).clone()) {
+                collection.items.push(item);
             }
         }
         if !damaged {
@@ -118,28 +137,28 @@ impl Collection {
         }
     }
 
-    pub fn items(&self) -> &[Saved] {
+    pub fn items(&self) -> &[T] {
         &self.items
     }
 
-    pub fn contains(&self, id: &VideoId) -> bool {
+    pub fn contains(&self, id: &T::Id) -> bool {
         self.ids.contains(id)
     }
 
-    /// Pone el vídeo el primero, y lo quita de donde estuviera.
-    pub fn put(&mut self, video: &Video, at: u64) {
-        self.remove(&video.id);
-        self.ids.insert(video.id.clone());
-        self.items.insert(0, Saved::new(video, at));
+    /// Lo pone el primero, y lo quita de donde estuviera.
+    pub fn put(&mut self, item: T) {
+        self.remove(item.id());
+        self.ids.insert(item.id().clone());
+        self.items.insert(0, item);
         for old in self.items.drain(self.limit.min(self.items.len())..) {
-            self.ids.remove(&old.video.id);
+            self.ids.remove(old.id());
         }
         self.revision += 1;
     }
 
-    pub fn remove(&mut self, id: &VideoId) {
+    pub fn remove(&mut self, id: &T::Id) {
         if self.ids.remove(id) {
-            self.items.retain(|saved| saved.video.id != *id);
+            self.items.retain(|item| item.id() != id);
             self.revision += 1;
         }
     }
@@ -152,7 +171,7 @@ impl Collection {
     }
 
     /// Lo que falta por escribir, si falta algo.
-    pub fn pending(&self) -> Option<Save> {
+    pub fn pending(&self) -> Option<Save<T>> {
         let file = self.file.as_ref()?;
         (self.revision > *lock(&file.written)).then(|| Save {
             items: self.items.clone(),
@@ -162,7 +181,7 @@ impl Collection {
     }
 }
 
-impl Save {
+impl<T: Serialize> Save<T> {
     /// Escribe en disco. Las escrituras de un mismo archivo se hacen por turnos
     /// y una antigua nunca pisa a otra más nueva.
     pub fn run(self) -> Result<(), String> {
@@ -189,11 +208,11 @@ fn lock(written: &Mutex<u64>) -> std::sync::MutexGuard<'_, u64> {
 }
 
 /// Lo que se pudo leer, y si algo se quedó fuera.
-fn parse(bytes: &[u8]) -> (Vec<Saved>, bool) {
+fn parse<T: DeserializeOwned>(bytes: &[u8]) -> (Vec<T>, bool) {
     match serde_json::from_slice::<RawDocument>(bytes) {
         Ok(document) if document.version == VERSION => {
             let total = document.items.len();
-            let items: Vec<Saved> = document
+            let items: Vec<T> = document
                 .items
                 .into_iter()
                 .filter_map(|item| serde_json::from_value(item).ok())
@@ -215,6 +234,7 @@ pub fn now() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::{Saved, Video, VideoId};
 
     struct Folder(PathBuf);
 
@@ -226,7 +246,7 @@ mod tests {
             Self(dir)
         }
 
-        fn open(&self) -> (Collection, Option<String>) {
+        fn open(&self) -> (Collection<Saved>, Option<String>) {
             Collection::open(&self.0, "history", 3)
         }
 
@@ -249,6 +269,7 @@ mod tests {
         Video {
             id: VideoId::try_from(id.to_owned()).unwrap(),
             title: format!("Título {id} 🎵"),
+            channel_id: None,
             channel_name: None,
             duration_s: Some(1),
             published_text: Some("5y ago".into()),
@@ -257,7 +278,7 @@ mod tests {
         }
     }
 
-    fn ids(collection: &Collection) -> Vec<String> {
+    fn ids(collection: &Collection<Saved>) -> Vec<String> {
         let first = |saved: &Saved| saved.video.title.chars().nth(7).unwrap().to_string();
         collection.items().iter().map(first).collect()
     }
@@ -271,7 +292,7 @@ mod tests {
     fn ordena_sin_repetir_y_respeta_el_limite() {
         let (mut history, _) = Folder::new("orden").open();
         for id in [A, B, C, A, D] {
-            history.put(&video(id), 1);
+            history.put(Saved::new(&video(id), 1));
         }
         assert_eq!(ids(&history), ["d", "a", "c"]);
         assert!(!history.contains(&video(B).id));
@@ -283,8 +304,8 @@ mod tests {
         let (mut history, notice) = folder.open();
         assert_eq!(notice, None);
         assert!(history.pending().is_none(), "sin cambios no se escribe");
-        history.put(&video(A), 100);
-        history.put(&video(B), 200);
+        history.put(Saved::new(&video(A), 100));
+        history.put(Saved::new(&video(B), 200));
         history.pending().unwrap().run().unwrap();
         assert!(history.pending().is_none());
 
@@ -299,9 +320,9 @@ mod tests {
     fn una_escritura_antigua_no_pisa_a_la_nueva() {
         let folder = Folder::new("turnos");
         let (mut history, _) = folder.open();
-        history.put(&video(A), 1);
+        history.put(Saved::new(&video(A), 1));
         let old = history.pending().unwrap();
-        history.put(&video(B), 2);
+        history.put(Saved::new(&video(B), 2));
         history.pending().unwrap().run().unwrap();
         old.run().unwrap();
         assert_eq!(ids(&folder.open().0), ["b", "a"]);
@@ -315,7 +336,7 @@ mod tests {
             fs::write(folder.0.join("history.json"), damaged).unwrap();
             let (mut history, notice) = folder.open();
             assert!(notice.unwrap().contains(".bak"));
-            history.put(&video(A), 1);
+            history.put(Saved::new(&video(A), 1));
             history.pending().unwrap().run().unwrap();
             assert_eq!(fs::read_to_string(&folder.backups()[0]).unwrap(), damaged);
             assert_eq!(ids(&folder.open().0), ["a"]);
@@ -326,7 +347,7 @@ mod tests {
     fn conserva_lo_que_se_entiende() {
         let folder = Folder::new("parcial");
         let (mut history, _) = folder.open();
-        history.put(&video(A), 1);
+        history.put(Saved::new(&video(A), 1));
         history.pending().unwrap().run().unwrap();
         let path = folder.0.join("history.json");
         let json = fs::read_to_string(&path).unwrap();
@@ -344,7 +365,7 @@ mod tests {
         fs::create_dir_all(folder.0.join("history.json")).unwrap();
         let (mut history, notice) = folder.open();
         assert!(notice.is_some());
-        history.put(&video(A), 1);
+        history.put(Saved::new(&video(A), 1));
         assert!(history.pending().is_none());
     }
 }

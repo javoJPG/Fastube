@@ -4,11 +4,12 @@ mod repository;
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::{env, fs};
 
 use directories::BaseDirs;
 
-pub use repository::{Collection, now};
+pub use repository::{Collection, Entry, now};
 
 /// `%APPDATA%\Fastube`, o la carpeta de `FASTUBE_DATA_DIR` si está definida.
 pub fn data_dir() -> Option<PathBuf> {
@@ -33,7 +34,10 @@ fn write(path: &Path, contents: &[u8], durable: bool) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
-    let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
+    // Con un nombre distinto cada vez, dos escrituras a la vez no se estorban.
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let number = NEXT.fetch_add(1, Ordering::Relaxed);
+    let temporary = path.with_extension(format!("{}-{number}.tmp", std::process::id()));
     let mut file = fs::File::create(&temporary)?;
     file.write_all(contents)?;
     if durable {

@@ -48,6 +48,7 @@ El primer ajuste está explicado en `ui/theme.rs` (`page`). Para repetir la medi
 ```powershell
 cargo run --release --features medir -- medir
 cargo run --release --features medir -- medir historial
+cargo run --release --features medir -- medir novedades
 ```
 
 ---
@@ -152,23 +153,26 @@ Se descartó `rustypipe`: su última versión es de abril de 2025 y los 90 víde
 {"v":1,"op":"search_more","token":"..."}
 {"v":1,"op":"suggest","query":"rust prog"}
 {"v":1,"op":"channel","ids":["UCsBjURrPoezykLs9EqgamOA"]}
+{"v":1,"op":"channel_more","token":"..."}
 ```
 
 ```json
 {"ok":true,"videos":[],"next":"..."}
 {"ok":true,"suggestions":["rust programming"]}
 {"ok":true,"id":"UCsBjURrPoezykLs9EqgamOA","videos":[],"next":null}
-{"ok":false,"id":"UCsBjURrPoezykLs9EqgamOA","error":{"kind":"network","message":"..."}}
+{"ok":false,"id":"UCaaaaaaaaaaaaaaaaaaaaaa","error":{"kind":"not_found","message":"..."}}
 ```
 
 `kind` puede ser `network`, `not_found`, `blocked`, `old_node`, `bad_request` o `parse`. Cada vídeo lleva `id`, `title`, `channel_id`, `channel_name`, `duration_s`, `published_text`, `views_text` y `thumbnail`; todos menos `id` y `title` pueden faltar.
 
 ### Reglas
 
-* Tiempo máximo de 15 s por consulta. Al vencer, o si el usuario lanza otra búsqueda, se mata el proceso.
+* `channel` responde con una línea por canal, según llegan. Un error con `id` es solo de ese canal; sin `id`, de toda la consulta.
+* Tiempo máximo de 15 s por línea de respuesta. Si se corta a medias, se aprovechan los canales que ya llegaron. Al vencer, o si el usuario lanza otra búsqueda, se mata el proceso.
 * Las novedades de varios canales van en **un solo proceso**, con 4 canales a la vez, para no abrir un Node por canal.
 * `Innertube.create` usa `retrieve_player: false`, porque los streams los obtiene `yt-dlp`, y `retrieve_innertube_config: false`, que ahorra cerca de 1 s sin perder región ni idioma.
 * El idioma se fija en inglés (`lang: "en"`) para interpretar siempre igual textos como `6d ago`. La interfaz los traduce.
+* Los vídeos de un canal salen de una sola petición a su pestaña «Vídeos». Ahí YouTube usa otro formato, sin el canal y con las vistas abreviadas (`2.7M`).
 * YouTube solo da fechas relativas. Se convierten a una fecha aproximada, suficiente para ordenar las novedades.
 * YouTube.js a veces avisa de elementos que no reconoce y aun así responde bien. Un aviso no es un error.
 * El archivo empaquetado se guarda en el repositorio y se incrusta en `fastube.exe`. Al arrancar se copia a `%LOCALAPPDATA%\Fastube\` si falta o ha cambiado.
@@ -197,6 +201,7 @@ Fastube/
 └── src/
     ├── main.rs              # Ventana y arranque de iced
     ├── app.rs               # State, Message, update, view, subscription
+    ├── app/news.rs         # Mezcla y caché de las novedades
     ├── app/medir.rs         # Medición de fluidez y RAM (feature `medir`)
     ├── models.rs            # Video, Channel, Config (sin formatos de YouTube.js)
     ├── error.rs             # Errores con mensaje legible para el usuario
@@ -254,7 +259,7 @@ Los archivos se crean en la fase que los necesita, no todos al principio.
 * Cada JSON lleva `version` para poder migrarlo. Se escribe en un temporal de la misma carpeta, se espera a que esté en el disco y luego se reemplaza.
 * Se guarda en otro hilo tras cada cambio, y al cerrar se guarda lo que falte.
 * Si un JSON está dañado, se copia a `.bak`, se conserva lo que se entienda y se avisa; nunca se sobrescribe sin copia. Si no se puede leer o copiar, no se escribe nada en él.
-* El historial y los favoritos guardan como máximo 5.000 entradas cada uno. Un vídeo entra en el historial cuando empieza a reproducirse.
+* El historial y los favoritos guardan como máximo 5.000 entradas cada uno, y las suscripciones, 1.000. Un vídeo entra en el historial cuando empieza a reproducirse.
 * No se guardan las vistas ni la antigüedad del vídeo, porque se quedarían anticuadas.
 
 **Privacidad**
@@ -301,10 +306,15 @@ Cada fase termina con la aplicación funcionando. No se empieza la siguiente sin
 **Comprobado el 2026-12-29:** ambas cosas. Con 5.000 vídeos en el historial la lista va igual que con 100: 11,6 ms por fotograma y 39 MB de RAM.
 
 ### Fase 4: Canales y suscripciones
-- [ ] Operación `channel`, página de canal y suscripción local.
-- [ ] Novedades: un solo proceso para todos los canales y caché de 15 minutos.
+- [x] Operación `channel`, página de canal y suscripción local.
+- [x] Novedades: un solo proceso para todos los canales y caché de 15 minutos.
 
 **Hecho cuando:** las novedades cargan aunque falle uno de los canales.
+
+**Comprobado el 2026-12-29:** 73 canales, uno de ellos inexistente, en 5,4 s. Con los 2.007 vídeos que devuelven, 11,8 ms por fotograma y 54 MB de RAM.
+
+* La caché de novedades está en memoria: al abrir Fastube se vuelven a pedir.
+* Un canal que falla conserva los vídeos que ya se tenían de él.
 
 ### Fase 5: Control del reproductor
 - [ ] IPC con `mpv`: pausa, progreso, cola y calidad.

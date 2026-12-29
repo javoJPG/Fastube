@@ -39140,9 +39140,39 @@ function mapVideo(v) {
     thumbnail: v.thumbnails?.at(-1)?.url ?? null
   };
 }
+function mapLockup(v) {
+  const title = v.metadata?.title?.text;
+  if (v.content_type !== "VIDEO" || !v.content_id || !title) return null;
+  const parts = (v.metadata.metadata?.metadata_rows ?? []).flatMap((row) => row.metadata_parts ?? []).map((part) => part.text?.text?.trim() ?? "");
+  const badges = (v.content_image?.overlays ?? []).flatMap((o) => o.badges ?? []).map((b) => b.text);
+  const views = parts.map((p) => /^([\d.,]+[KMB]?)(?: views?)?$/.exec(p)?.[1]).find(Boolean);
+  return {
+    id: v.content_id,
+    title,
+    channel_id: null,
+    channel_name: null,
+    duration_s: badges.map(parseDuration).find(Boolean) ?? null,
+    published_text: parts.find((p) => / ago$/.test(p)) ?? null,
+    views_text: views ? `${views} views` : null,
+    // Van de mayor a menor; en la búsqueda, al revés.
+    thumbnail: v.content_image?.image?.[0]?.url ?? null
+  };
+}
+function parseDuration(text2) {
+  if (!/^\d+(:\d\d){1,2}$/.test(text2)) return null;
+  return text2.split(":").reduce((total, part) => total * 60 + Number(part), 0);
+}
+async function eachLimited(items, limit, task) {
+  const queue = items.values();
+  const worker = async () => {
+    for (const item of queue) await task(item);
+  };
+  await Promise.all(Array.from({ length: limit }, worker));
+}
 function errorKind(e) {
   if (e instanceof RequestError) return "bad_request";
   if (e instanceof OldNodeError) return "old_node";
+  if (e instanceof NotFoundError) return "not_found";
   const status = /failed with status code (\d+)/.exec(e?.message)?.[1];
   if (status === "403" || status === "429") return "blocked";
   if (status === "404") return "not_found";
@@ -39154,7 +39184,9 @@ var RequestError = class extends Error {
 };
 var OldNodeError = class extends Error {
 };
-var FIELDS = { search: "query", search_more: "token", suggest: "query" };
+var NotFoundError = class extends Error {
+};
+var FIELDS = { search: "query", search_more: "token", suggest: "query", channel: "ids", channel_more: "token" };
 function parseRequest(text2) {
   let req;
   try {
@@ -39165,32 +39197,71 @@ function parseRequest(text2) {
   if (req?.v !== 1) throw new RequestError("versi\xF3n de petici\xF3n no admitida");
   const field = Object.hasOwn(FIELDS, req.op) ? FIELDS[req.op] : null;
   if (!field) throw new RequestError("operaci\xF3n desconocida");
-  if (typeof req[field] !== "string" || !req[field].trim()) {
-    throw new RequestError(`falta ${field}`);
-  }
+  const valid = field === "ids" ? areChannels(req.ids) : typeof req[field] === "string" && req[field].trim();
+  if (!valid) throw new RequestError(`falta ${field} o no es v\xE1lido`);
   return req;
+}
+function areChannels(ids) {
+  return Array.isArray(ids) && ids.length > 0 && ids.every((id) => /^UC[\w-]{22}$/.test(id));
 }
 
 // src/main.mjs
 console.log = console.info = console.debug = console.error;
+var VIDEOS_TAB = "EgZ2aWRlb3PyBgQKAjoA";
+var CHANNELS_AT_ONCE = 4;
 var operations = {
   async search(yt, { query }) {
-    return page(await yt.search(query, { type: "video" }));
+    return searchPage(await yt.search(query, { type: "video" }));
   },
   async search_more(yt, { token }) {
     const response = await yt.actions.execute("/search", { continuation: token });
-    return page(new youtube_exports.Search(yt.actions, response));
+    return searchPage(new youtube_exports.Search(yt.actions, response));
   },
   async suggest(yt, { query }) {
     return { suggestions: await yt.getSearchSuggestions(query) };
+  },
+  /** Una línea por canal, según llegan: el fallo de uno no afecta a los demás. */
+  async channel(yt, { ids }) {
+    await eachLimited(ids, CHANNELS_AT_ONCE, async (id) => {
+      try {
+        send({ ok: true, id, ...await channelPage(yt, id) });
+      } catch (e) {
+        send({ id, ...failure(e) });
+      }
+    });
+  },
+  async channel_more(yt, { token }) {
+    const { data } = await yt.actions.execute("/browse", { continuation: token });
+    const parsed = parser_exports.parseResponse(data);
+    return gridPage(parsed.on_response_received_endpoints_memo ?? parsed.on_response_received_actions_memo);
   }
 };
-function page(result) {
-  const more = result.memo.getType(nodes_exports.ContinuationItem).at(-1);
-  return {
-    videos: [...result.videos].map(mapVideo).filter(Boolean),
-    next: more?.endpoint?.payload?.token ?? null
-  };
+async function channelPage(yt, id) {
+  const { data } = await yt.actions.execute("/browse", { browseId: id, params: VIDEOS_TAB });
+  const alert = data.alerts?.find((a) => a.alertRenderer?.type === "ERROR")?.alertRenderer;
+  if (alert && !data.contents) throw new NotFoundError(alert.text?.simpleText ?? "canal no disponible");
+  const memo = parser_exports.parseResponse(data).contents_memo;
+  const tab = memo?.getType(nodes_exports.Tab).find((t) => t.selected);
+  return tab?.title === "Videos" ? gridPage(memo) : { videos: [], next: null };
+}
+function searchPage(result) {
+  return page([...result.videos].map(mapVideo), result.memo);
+}
+function gridPage(memo) {
+  if (!memo) throw new Error("respuesta de canal sin contenido");
+  const videos = memo.getType(nodes_exports.LockupView).map(mapLockup);
+  return page(videos.concat(memo.getType(nodes_exports.Video).map(mapVideo)), memo);
+}
+function page(videos, memo) {
+  const more = memo.getType(nodes_exports.ContinuationItem).at(-1);
+  return { videos: videos.filter(Boolean), next: more?.endpoint?.payload?.token ?? null };
+}
+function send(reply) {
+  process.stdout.write(JSON.stringify(reply) + "\n");
+}
+function failure(e) {
+  console.error(e);
+  return { ok: false, error: { kind: errorKind(e), message: String(e?.message ?? e).slice(0, 300) } };
 }
 async function run(request) {
   const yt = await Innertube.create({
@@ -39202,12 +39273,11 @@ async function run(request) {
   });
   return operations[request.op](yt, request);
 }
-var reply;
 try {
   if (parseInt(process.versions.node) < 22) throw new OldNodeError(process.versions.node);
-  reply = { ok: true, ...await run(parseRequest(await text(process.stdin))) };
+  const reply = await run(parseRequest(await text(process.stdin)));
+  if (reply) send({ ok: true, ...reply });
 } catch (e) {
-  console.error(e);
-  reply = { ok: false, error: { kind: errorKind(e), message: String(e?.message ?? e).slice(0, 300) } };
+  send(failure(e));
 }
-process.stdout.write(JSON.stringify(reply) + "\n", () => process.exit(0));
+process.stdout.write("", () => process.exit(0));

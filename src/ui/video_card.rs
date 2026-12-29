@@ -94,10 +94,19 @@ pub fn video_card(card: Card<'_>, width: f32) -> Element<'_, Message> {
             .line_height(LINE)
             .height(lines * size * LINE - 1.0)
     };
-    let channel = video.channel_name.clone().unwrap_or_default();
+    let name = video.channel_name.clone().unwrap_or_default();
+    let name = line(name, SMALL_SIZE, 1.0);
+    let channel: Element<'_, Message> = match video.channel() {
+        Some(channel) => button(name)
+            .style(theme::link)
+            .padding(0)
+            .on_press(Message::OpenChannel(channel))
+            .into(),
+        None => name.style(theme::muted).into(),
+    };
     let info = column![
         line(video.title.clone(), TITLE_SIZE, 2.0),
-        line(channel, SMALL_SIZE, 1.0).style(theme::muted),
+        channel,
         line(details, SMALL_SIZE, 1.0).style(theme::muted),
     ]
     .spacing(3)

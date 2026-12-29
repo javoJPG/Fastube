@@ -1,4 +1,6 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+
+use crate::storage::Entry;
 
 /// Identificador de YouTube ya validado: se puede usar para construir una URL.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -35,10 +37,58 @@ impl TryFrom<String> for VideoId {
     }
 }
 
+/// Identificador de un canal ya validado.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct ChannelId(String);
+
+impl From<ChannelId> for String {
+    fn from(id: ChannelId) -> Self {
+        id.0
+    }
+}
+
+impl TryFrom<String> for ChannelId {
+    type Error = &'static str;
+
+    fn try_from(id: String) -> Result<Self, Self::Error> {
+        let valid = id.len() == 24
+            && id.starts_with("UC")
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+        valid.then_some(Self(id)).ok_or("id de canal no válido")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Channel {
+    pub id: ChannelId,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Subscription {
+    pub channel: Channel,
+    /// Cuándo se creó, en segundos desde 1970.
+    pub at: u64,
+}
+
+impl Entry for Subscription {
+    type Id = ChannelId;
+
+    fn id(&self) -> &ChannelId {
+        &self.channel.id
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Video {
     pub id: VideoId,
     pub title: String,
+    /// Si llega uno no válido solo se pierde el enlace al canal, no el vídeo.
+    #[serde(default, deserialize_with = "valid_or_none")]
+    pub channel_id: Option<ChannelId>,
     pub channel_name: Option<String>,
     pub duration_s: Option<u32>,
     pub published_text: Option<String>,
@@ -46,7 +96,25 @@ pub struct Video {
     pub thumbnail: Option<String>,
 }
 
+fn valid_or_none<'de, D: Deserializer<'de>>(value: D) -> Result<Option<ChannelId>, D::Error> {
+    let id = Option::<String>::deserialize(value)?;
+    Ok(id.and_then(|id| id.try_into().ok()))
+}
+
 impl Video {
+    pub fn channel(&self) -> Option<Channel> {
+        Some(Channel {
+            id: self.channel_id.clone()?,
+            name: self.channel_name.clone()?,
+        })
+    }
+
+    /// Segundos aproximados desde que se publicó.
+    pub fn age(&self) -> Option<u64> {
+        let (amount, unit) = parse_age(self.published_text.as_deref()?)?;
+        Some(amount.saturating_mul(unit.0))
+    }
+
     /// `1,2 M de vistas · hace 5 años`, con lo que se sepa.
     pub fn details(&self) -> String {
         let views = self.views_text.as_deref().and_then(translate_views);
@@ -67,6 +135,14 @@ pub struct Saved {
     pub at: u64,
 }
 
+impl Entry for Saved {
+    type Id = VideoId;
+
+    fn id(&self) -> &VideoId {
+        &self.video.id
+    }
+}
+
 impl Saved {
     /// Las vistas y la fecha relativa se quedarían anticuadas, así que se omiten.
     pub fn new(video: &Video, at: u64) -> Self {
@@ -81,31 +157,49 @@ impl Saved {
     }
 }
 
-/// Tiempo transcurrido: `hace 3 horas`.
-pub fn time_ago(seconds: u64) -> String {
-    const UNITS: [(u64, &str, &str); 6] = [
-        (365 * 86_400, "año", "años"),
-        (30 * 86_400, "mes", "meses"),
-        (7 * 86_400, "semana", "semanas"),
-        (86_400, "día", "días"),
-        (3_600, "hora", "horas"),
-        (60, "minuto", "minutos"),
-    ];
-    UNITS.iter().find(|(size, ..)| seconds >= *size).map_or(
-        "hace un momento".to_owned(),
-        |(size, one, many)| {
-            let amount = seconds / size;
-            format!("hace {amount} {}", if amount == 1 { one } else { many })
-        },
-    )
+/// Segundos que dura, singular y plural.
+type Unit = (u64, &'static str, &'static str);
+
+const YEAR: Unit = (365 * 86_400, "año", "años");
+const MONTH: Unit = (30 * 86_400, "mes", "meses");
+const WEEK: Unit = (7 * 86_400, "semana", "semanas");
+const DAY: Unit = (86_400, "día", "días");
+const HOUR: Unit = (3_600, "hora", "horas");
+const MINUTE: Unit = (60, "minuto", "minutos");
+const SECOND: Unit = (1, "segundo", "segundos");
+
+fn ago(amount: u64, (_, one, many): Unit) -> String {
+    format!("hace {amount} {}", if amount == 1 { one } else { many })
 }
 
-/// `2,797,946 views` → `2,7 M de vistas`. Lo que no se reconoce se omite.
+/// Tiempo transcurrido: `hace 3 horas`.
+pub fn time_ago(seconds: u64) -> String {
+    [YEAR, MONTH, WEEK, DAY, HOUR, MINUTE]
+        .into_iter()
+        .find(|unit| seconds >= unit.0)
+        .map_or("hace un momento".to_owned(), |unit| {
+            ago(seconds / unit.0, unit)
+        })
+}
+
+/// `2,797,946 views` o `2.7M views` → `2,7 M de vistas`. Lo que no se reconoce
+/// se omite.
 fn translate_views(text: &str) -> Option<String> {
     let number = text
         .strip_suffix(" views")
         .or_else(|| text.strip_suffix(" view"))?;
-    let views: u64 = number.replace(',', "").parse().ok()?;
+    let views = match number.find(['K', 'M', 'B']) {
+        Some(end) => {
+            let unit = match &number[end..] {
+                "K" => 1e3,
+                "M" => 1e6,
+                "B" => 1e9,
+                _ => return None,
+            };
+            (number[..end].parse::<f64>().ok()? * unit).round() as u64
+        }
+        None => number.replace(',', "").parse().ok()?,
+    };
     Some(match views {
         1 => "1 vista".to_owned(),
         0..1_000 => format!("{views} vistas"),
@@ -126,24 +220,25 @@ fn short(value: u64, unit: u64) -> String {
 
 /// `5y ago`, `Streamed 5 years ago` → `hace 5 años`. Lo desconocido se omite.
 fn translate_age(text: &str) -> Option<String> {
+    let (amount, unit) = parse_age(text)?;
+    Some(ago(amount, unit))
+}
+
+fn parse_age(text: &str) -> Option<(u64, Unit)> {
     let start = text.find(|c: char| c.is_ascii_digit())?;
     let age = text[start..].strip_suffix(" ago")?;
     let end = age.find(|c: char| !c.is_ascii_digit())?;
-    let amount: u32 = age[..end].parse().ok()?;
-    let (one, many) = match age[end..].trim().trim_end_matches('s') {
-        "y" | "yr" | "year" => ("año", "años"),
-        "mo" | "month" => ("mes", "meses"),
-        "w" | "wk" | "week" => ("semana", "semanas"),
-        "d" | "day" => ("día", "días"),
-        "h" | "hr" | "hour" => ("hora", "horas"),
-        "m" | "min" | "minute" => ("minuto", "minutos"),
-        "" | "sec" | "second" => ("segundo", "segundos"),
+    let unit = match age[end..].trim().trim_end_matches('s') {
+        "y" | "yr" | "year" => YEAR,
+        "mo" | "month" => MONTH,
+        "w" | "wk" | "week" => WEEK,
+        "d" | "day" => DAY,
+        "h" | "hr" | "hour" => HOUR,
+        "m" | "min" | "minute" => MINUTE,
+        "" | "sec" | "second" => SECOND,
         _ => return None,
     };
-    Some(format!(
-        "hace {amount} {}",
-        if amount == 1 { one } else { many }
-    ))
+    Some((age[..end].parse().ok()?, unit))
 }
 
 /// `149` → `2:29`, `4000` → `1:06:40`.
@@ -171,6 +266,33 @@ mod tests {
     }
 
     #[test]
+    fn valida_canales() {
+        let valid = |id: &str| ChannelId::try_from(id.to_owned()).is_ok();
+        assert!(valid("UCsBjURrPoezykLs9EqgamOA"));
+        for bad in [
+            "",
+            "N/A",
+            "@fireship",
+            "XXsBjURrPoezykLs9EqgamOA",
+            "UCsBjURr/oezykLs9EqgamOA",
+        ] {
+            assert!(!valid(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn lee_videos_con_y_sin_canal() {
+        let read = |channel: &str| {
+            let json = format!(r#"{{"id":"5C_HPTJg5ek","title":"t","channel_name":"c"{channel}}}"#);
+            serde_json::from_str::<Video>(&json).unwrap().channel()
+        };
+        assert!(read(r#","channel_id":"UCsBjURrPoezykLs9EqgamOA""#).is_some());
+        // Así se guardaban antes de las suscripciones.
+        assert_eq!(read(""), None);
+        assert_eq!(read(r#","channel_id":"N/A""#), None);
+    }
+
+    #[test]
     fn los_archivos_distinguen_mayusculas() {
         let stem = |id: &str| VideoId::try_from(id.to_owned()).unwrap().file_stem();
         assert_eq!(stem("abcdefghijk"), "6162636465666768696a6b");
@@ -190,10 +312,14 @@ mod tests {
             ("77,300 views", "77 mil vistas"),
             ("2,797,946 views", "2,7 M de vistas"),
             ("1,234,567,890 views", "1234 M de vistas"),
+            ("259 views", "259 vistas"),
+            ("45K views", "45 mil vistas"),
+            ("2.7M views", "2,7 M de vistas"),
+            ("1.1B views", "1100 M de vistas"),
         ] {
             assert_eq!(translate_views(text).as_deref(), Some(expected));
         }
-        for unknown in ["", "No views", "1.2K watching"] {
+        for unknown in ["", "No views", "1.2K watching", "K views", "1.2KM views"] {
             assert_eq!(translate_views(unknown), None);
         }
     }
@@ -206,6 +332,7 @@ mod tests {
             ("2w ago", "hace 2 semanas"),
             ("6d ago", "hace 6 días"),
             ("30m ago", "hace 30 minutos"),
+            ("25 min ago", "hace 25 minutos"),
             ("Streamed 1 year ago", "hace 1 año"),
             ("45s ago", "hace 45 segundos"),
         ] {

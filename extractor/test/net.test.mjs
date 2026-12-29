@@ -6,13 +6,17 @@ import { test } from 'node:test';
 
 const script = fileURLToPath(new URL('../dist/extractor.mjs', import.meta.url));
 
-function ask(request, args = []) {
+function askAll(request, args = []) {
   const r = spawnSync(process.execPath, [...args, script], {
     input: JSON.stringify(request), encoding: 'utf8', timeout: 20_000,
   });
-  const lines = r.stdout.trim().split('\n');
-  assert.equal(lines.length, 1, r.stderr);
-  return JSON.parse(lines[0]);
+  return r.stdout.trim().split('\n').map((line) => JSON.parse(line));
+}
+
+function ask(request, args) {
+  const replies = askAll(request, args);
+  assert.equal(replies.length, 1);
+  return replies[0];
 }
 
 test('busca vídeos', () => {
@@ -47,4 +51,21 @@ test('sin red responde con un error de red', () => {
   const r = ask({ v: 1, op: 'search', query: 'rust' }, ['--import', noDns]);
   assert.equal(r.ok, false);
   assert.equal(r.error.kind, 'network', JSON.stringify(r));
+});
+
+test('el fallo de un canal no afecta a los demás', () => {
+  const [fireship, missing, music, news] = ['UCsBjURrPoezykLs9EqgamOA', 'UCaaaaaaaaaaaaaaaaaaaaaa', 'UC-9-kyTW8ZkZNDHQJ6FgpwQ', 'UCoMdktPbSTixAyNGwb-UYkQ'];
+  const replies = askAll({ v: 1, op: 'channel', ids: [fireship, missing, music, news] });
+  assert.equal(replies.length, 4);
+  const by = Object.fromEntries(replies.map((r) => [r.id, r]));
+  assert.equal(by[missing].error.kind, 'not_found');
+  assert.deepEqual([by[music].ok, by[music].videos], [true, []], 'no tiene pestaña de vídeos');
+  for (const id of [fireship, news]) {
+    assert.ok(by[id].videos.length >= 20 && by[id].next);
+    assert.ok(by[id].videos.filter((v) => v.duration_s && v.published_text && v.views_text && v.thumbnail).length >= 15);
+  }
+  const more = ask({ v: 1, op: 'channel_more', token: by[fireship].next });
+  assert.ok(more.ok && more.next && more.videos.length >= 20, JSON.stringify(more).slice(0, 300));
+  const seen = new Set(by[fireship].videos.map((v) => v.id));
+  assert.ok(more.videos.every((v) => !seen.has(v.id)));
 });

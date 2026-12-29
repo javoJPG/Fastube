@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { errorKind, mapVideo, parseRequest, RequestError } from '../src/map.mjs';
+import { eachLimited, errorKind, mapLockup, mapVideo, NotFoundError, parseRequest, RequestError } from '../src/map.mjs';
 
 test('convierte un vídeo completo', () => {
   const v = mapVideo({
@@ -27,12 +27,46 @@ test('clasifica los errores', () => {
   assert.equal(errorKind(new Error('Request to x failed with status code 429')), 'blocked');
   assert.equal(errorKind(new Error('Request to x failed with status code 503')), 'network');
   assert.equal(errorKind(new TypeError('x is undefined')), 'parse');
+  assert.equal(errorKind(new NotFoundError('no')), 'not_found');
 });
 
 test('rechaza peticiones no válidas', () => {
   for (const bad of ['', '{', 'null', '{"v":2}', '{"v":1,"op":"x"}', '{"v":1,"op":"search","query":" "}',
-    '{"v":1,"op":"search_more","query":"x"}', '{"v":1,"op":"toString"}']) {
+    '{"v":1,"op":"search_more","query":"x"}', '{"v":1,"op":"toString"}',
+    '{"v":1,"op":"channel","ids":[]}', '{"v":1,"op":"channel","ids":["xx"]}', '{"v":1,"op":"channel","ids":"UCsBjURrPoezykLs9EqgamOA"}']) {
     assert.throws(() => parseRequest(bad), RequestError);
   }
   assert.equal(parseRequest('{"v":1,"op":"search","query":"ñ"}').query, 'ñ');
+});
+
+const lockup = (parts, badges, extra) => ({
+  content_type: 'VIDEO', content_id: 'aPqG5OIbiJo',
+  metadata: { title: { text: 'T' }, metadata: { metadata_rows: [{ metadata_parts: parts.map((text) => ({ text: { text } })) }] } },
+  content_image: { image: [{ url: 'grande' }, { url: 'chica' }], overlays: [{ badges: badges.map((text) => ({ text })) }, {}] },
+  ...extra,
+});
+
+test('convierte un vídeo de una página de canal', () => {
+  const v = mapLockup(lockup(['Lofi Girl', 'and otros', '214K', '3w ago'], ['4K', '1:05:48']));
+  assert.deepEqual(v, {
+    id: 'aPqG5OIbiJo', title: 'T', channel_id: null, channel_name: null, duration_s: 3948,
+    published_text: '3w ago', views_text: '214K views', thumbnail: 'grande',
+  });
+  const live = mapLockup(lockup(['1.2K watching'], ['LIVE']));
+  assert.deepEqual([live.duration_s, live.published_text, live.views_text], [null, null, null]);
+  assert.equal(mapLockup(lockup([], [], { content_type: 'PLAYLIST' })), null);
+  assert.equal(mapLockup({ content_type: 'VIDEO', content_id: 'x' }), null);
+});
+
+test('no pasa del límite a la vez y atiende a todos', async () => {
+  let now = 0, most = 0;
+  const done = [];
+  await eachLimited([1, 2, 3, 4, 5, 6, 7], 3, async (n) => {
+    most = Math.max(most, ++now);
+    await new Promise((r) => setTimeout(r, 5));
+    now--;
+    done.push(n);
+  });
+  assert.equal(most, 3);
+  assert.deepEqual(done.sort(), [1, 2, 3, 4, 5, 6, 7]);
 });

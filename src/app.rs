@@ -9,22 +9,24 @@ use iced::widget::scrollable::AbsoluteOffset;
 use iced::widget::{
     button, center, column, container, operation, row, space, stack, text, text_input,
 };
-use iced::{Center, Element, Event, Fill, Subscription, Task, event, keyboard, task, window};
+use iced::{Center, Element, Event, Fill, Task, event, keyboard, task, window};
 use lru::LruCache;
 
 use crate::error::Error;
-use crate::models::{Saved, Video, VideoId, time_ago};
+use crate::models::{Channel, ChannelId, Saved, Subscription, Video, VideoId, time_ago};
 use crate::services::youtube::Page;
 use crate::services::{player, thumbnails, youtube};
-use crate::storage::{self, Collection};
+use crate::storage::{self, Collection, Entry};
 use crate::ui::sidebar::sidebar;
 use crate::ui::suggestions::suggestions;
 use crate::ui::theme;
 use crate::ui::video_card::Card;
 use crate::ui::video_grid::{LIST, video_grid};
+use news::News;
 
 #[cfg(feature = "medir")]
 pub mod medir;
+mod news;
 
 const SEARCH_INPUT: &str = "search";
 const PAGE_PADDING: f32 = 16.0;
@@ -38,21 +40,27 @@ const SUGGEST_MIN_CHARS: usize = 2;
 const MAX_SUGGESTIONS: usize = 8;
 const MAX_HISTORY: usize = 5_000;
 const MAX_FAVORITES: usize = 5_000;
+const MAX_SUBSCRIPTIONS: usize = 1_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Screen {
     #[default]
     Search,
+    News,
     Favorites,
     History,
+    /// Los vídeos de un canal; se llega desde una tarjeta o una suscripción.
+    Channel,
 }
 
 impl Screen {
     pub fn name(self) -> &'static str {
         match self {
             Self::Search => "Buscar",
+            Self::News => "Novedades",
             Self::Favorites => "Favoritos",
             Self::History => "Historial",
+            Self::Channel => "Canal",
         }
     }
 }
@@ -60,8 +68,9 @@ impl Screen {
 #[derive(Default)]
 struct State {
     screen: Screen,
-    history: Collection,
-    favorites: Collection,
+    history: Collection<Saved>,
+    favorites: Collection<Saved>,
+    subscriptions: Collection<Subscription>,
     /// Se ha pedido borrar el historial y falta confirmarlo.
     confirm_clear: bool,
     /// Problemas al leer o guardar los datos.
@@ -69,11 +78,12 @@ struct State {
     query: String,
     /// Último texto buscado, para reintentar aunque se haya editado el campo.
     submitted: String,
-    results: Results,
-    /// Número de la última búsqueda; las respuestas con otro número se ignoran.
-    search_id: u64,
-    /// Al sustituirlas se cancela la tarea y se cierra su proceso.
-    search_task: Option<task::Handle>,
+    search: Listing,
+    channel: Option<Channel>,
+    channel_videos: Listing,
+    /// Pantalla a la que se vuelve desde la de canal.
+    back: Screen,
+    news: News,
     suggestions: Vec<String>,
     suggest_task: Option<task::Handle>,
     thumbnails: Thumbnails,
@@ -81,6 +91,31 @@ struct State {
     playback: Option<Playback>,
     play_id: u64,
     play_task: Option<task::Handle>,
+}
+
+/// De dónde sale una lista de vídeos que se pide por páginas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    Search,
+    Channel,
+}
+
+#[derive(Default)]
+struct Listing {
+    results: Results,
+    /// Número de la última consulta; las respuestas con otro número se ignoran.
+    request: u64,
+    /// Al sustituirla se cancela la tarea y se cierra su proceso.
+    task: Option<task::Handle>,
+}
+
+impl State {
+    fn listing(&mut self, source: Source) -> &mut Listing {
+        match source {
+            Source::Search => &mut self.search,
+            Source::Channel => &mut self.channel_videos,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -147,10 +182,15 @@ pub enum Message {
     Show(Screen),
     QueryChanged(String),
     Search,
-    Retry,
-    SearchDone(u64, Result<Page, Error>),
-    LoadMore,
-    MoreDone(u64, Result<Page, Error>),
+    Retry(Source),
+    PageDone(Source, u64, Result<Page, Error>),
+    LoadMore(Source),
+    MoreDone(Source, u64, Result<Page, Error>),
+    OpenChannel(Channel),
+    ToggleSubscription(Channel),
+    /// Reintenta los canales que fallaron y, si es `true`, actualiza todos.
+    RefreshNews(bool),
+    NewsDone(u64, Vec<(ChannelId, Result<Page, Error>)>),
     /// Texto para el que se pidieron, y las sugerencias.
     Suggested(String, Vec<String>),
     SuggestionChosen(String),
@@ -195,10 +235,13 @@ fn boot(data: Option<&Path>) -> (State, Task<Message>) {
         Some(dir) => {
             let (history, history_notice) = Collection::open(dir, "history", MAX_HISTORY);
             let (favorites, favorites_notice) = Collection::open(dir, "favorites", MAX_FAVORITES);
+            let (subscriptions, subscriptions_notice) =
+                Collection::open(dir, "subscriptions", MAX_SUBSCRIPTIONS);
             State {
                 history,
                 favorites,
-                notices: [history_notice, favorites_notice]
+                subscriptions,
+                notices: [history_notice, favorites_notice, subscriptions_notice]
                     .into_iter()
                     .flatten()
                     .collect(),
@@ -217,7 +260,7 @@ fn boot(data: Option<&Path>) -> (State, Task<Message>) {
     (state, tasks)
 }
 
-fn subscription(state: &State) -> Subscription<Message> {
+fn subscription(state: &State) -> iced::Subscription<Message> {
     let close = window::close_requests().map(|_| Message::CloseRequested);
     if state.suggestions.is_empty() {
         return close;
@@ -229,7 +272,7 @@ fn subscription(state: &State) -> Subscription<Message> {
         }) => Some(Message::SuggestionsDismissed),
         _ => None,
     });
-    Subscription::batch([close, escape])
+    iced::Subscription::batch([close, escape])
 }
 
 fn update(state: &mut State, message: Message) -> Task<Message> {
@@ -239,7 +282,7 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
             if state.favorites.contains(&video.id) {
                 state.favorites.remove(&video.id);
             } else {
-                state.favorites.put(&video, storage::now());
+                state.favorites.put(Saved::new(&video, storage::now()));
             }
             save(&state.favorites)
         }
@@ -270,12 +313,9 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
         }
         Message::CloseRequested => {
             // Aquí sí se espera al disco: después ya no habrá otra ocasión.
-            for save in [&state.history, &state.favorites]
-                .into_iter()
-                .filter_map(Collection::pending)
-            {
-                let _ = save.run();
-            }
+            flush(&state.history);
+            flush(&state.favorites);
+            flush(&state.subscriptions);
             iced::exit()
         }
         Message::QueryChanged(query) => {
@@ -300,11 +340,12 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
             submit(state)
         }
         Message::Search => submit(state),
-        Message::Retry => search(state),
-        Message::SearchDone(id, result) => {
-            if id == state.search_id {
-                state.search_task = None;
-                state.results = match result {
+        Message::Retry(source) => load(state, source),
+        Message::PageDone(source, request, result) => {
+            let listing = state.listing(source);
+            if request == listing.request {
+                listing.task = None;
+                listing.results = match result {
                     Ok(page) => Results::Loaded(List {
                         videos: without_repeated(&[], page.videos),
                         next: page.next,
@@ -315,12 +356,13 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
             }
             Task::none()
         }
-        Message::LoadMore => load_more(state),
-        Message::MoreDone(id, result) => {
-            if id == state.search_id
-                && let Results::Loaded(list) = &mut state.results
+        Message::LoadMore(source) => load_more(state, source),
+        Message::MoreDone(source, request, result) => {
+            let listing = state.listing(source);
+            if request == listing.request
+                && let Results::Loaded(list) = &mut listing.results
             {
-                state.search_task = None;
+                listing.task = None;
                 match result {
                     Ok(page) => {
                         let new = without_repeated(&list.videos, page.videos);
@@ -332,6 +374,33 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
                 }
             }
             Task::none()
+        }
+        Message::OpenChannel(channel) => open_channel(state, channel),
+        Message::ToggleSubscription(channel) => {
+            if state.subscriptions.contains(&channel.id) {
+                state.subscriptions.remove(&channel.id);
+                state.news.merge(state.subscriptions.items());
+            } else {
+                let at = storage::now();
+                state.subscriptions.put(Subscription { channel, at });
+            }
+            save(&state.subscriptions)
+        }
+        Message::RefreshNews(all) => {
+            if all {
+                state.news.expire();
+            }
+            refresh_news(state)
+        }
+        Message::NewsDone(request, results) => {
+            if request != state.news.request {
+                return Task::none();
+            }
+            state.news.task = None;
+            let subscriptions = state.subscriptions.items();
+            state.news.receive(results, subscriptions, storage::now());
+            // Puede haber suscripciones nuevas desde que se preguntó.
+            ask_news(state)
         }
         Message::Scrolled(offset, visible) => {
             if offset == state.scroll.offset {
@@ -386,7 +455,9 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
                 match event {
                     player::Event::Playing => {
                         playback.status = PlaybackStatus::Playing;
-                        state.history.put(&playback.video, storage::now());
+                        state
+                            .history
+                            .put(Saved::new(&playback.video, storage::now()));
                         return save(&state.history);
                     }
                     player::Event::Closed(Ok(())) => state.playback = None,
@@ -418,15 +489,60 @@ fn show(state: &mut State, screen: Screen) -> Task<Message> {
         y: state.scroll.offset,
     };
     let scroll = operation::scroll_to(LIST, offset);
-    if screen == Screen::Search {
-        Task::batch([scroll, operation::focus(SEARCH_INPUT)])
+    match screen {
+        Screen::Search => Task::batch([scroll, operation::focus(SEARCH_INPUT)]),
+        Screen::News => Task::batch([scroll, refresh_news(state)]),
+        _ => scroll,
+    }
+}
+
+fn open_channel(state: &mut State, channel: Channel) -> Task<Message> {
+    if state.screen == Screen::Channel {
+        if state.channel.as_ref() == Some(&channel) {
+            return Task::none();
+        }
     } else {
-        scroll
+        state.back = state.screen;
+    }
+    state.channel = Some(channel);
+    state.scroll.saved.remove(&Screen::Channel);
+    let shown = show(state, Screen::Channel);
+    Task::batch([shown, load(state, Source::Channel)])
+}
+
+/// Pide las novedades que falten, también las que fallaron.
+fn refresh_news(state: &mut State) -> Task<Message> {
+    state.news.retry();
+    ask_news(state)
+}
+
+fn ask_news(state: &mut State) -> Task<Message> {
+    let stale = state
+        .news
+        .stale(state.subscriptions.items(), storage::now());
+    // Si ya hay una consulta en curso, al terminar se pedirá lo que falte.
+    if stale.is_empty() || state.news.task.is_some() {
+        return Task::none();
+    }
+    state.news.request += 1;
+    let request = state.news.request;
+    let (task, handle) = Task::perform(youtube::channels(stale), move |results| {
+        Message::NewsDone(request, results)
+    })
+    .abortable();
+    state.news.task = Some(handle.abort_on_drop());
+    task
+}
+
+/// Guarda los cambios sin salir de este hilo.
+fn flush<T: Entry>(collection: &Collection<T>) {
+    if let Some(save) = collection.pending() {
+        let _ = save.run();
     }
 }
 
 /// Guarda los cambios en otro hilo.
-fn save(collection: &Collection) -> Task<Message> {
+fn save<T: Entry + Send + 'static>(collection: &Collection<T>) -> Task<Message> {
     let Some(save) = collection.pending() else {
         return Task::none();
     };
@@ -442,27 +558,35 @@ fn submit(state: &mut State) -> Task<Message> {
         return Task::none();
     }
     state.submitted = query;
-    search(state)
+    load(state, Source::Search)
 }
 
-fn search(state: &mut State) -> Task<Message> {
+/// Pide la primera página.
+fn load(state: &mut State, source: Source) -> Task<Message> {
     close_suggestions(state);
     state.thumbnails.loading.clear();
-    state.search_id += 1;
-    let id = state.search_id;
-    let (task, handle) = Task::perform(youtube::search(state.submitted.clone()), move |result| {
-        Message::SearchDone(id, result)
-    })
-    .abortable();
-    state.search_task = Some(handle.abort_on_drop());
-    state.results = Results::Loading;
     state.scroll.offset = 0.0;
     state.scroll.moving = None;
+    let request = state.listing(source).request + 1;
+    let done = move |result| Message::PageDone(source, request, result);
+    let task = match (source, &state.channel) {
+        (Source::Search, _) => Task::perform(youtube::search(state.submitted.clone()), done),
+        (Source::Channel, Some(channel)) => Task::perform(youtube::channel(channel.clone()), done),
+        (Source::Channel, None) => return Task::none(),
+    };
+    let (task, handle) = task.abortable();
+    *state.listing(source) = Listing {
+        results: Results::Loading,
+        request,
+        task: Some(handle.abort_on_drop()),
+    };
     task
 }
 
-fn load_more(state: &mut State) -> Task<Message> {
-    let Results::Loaded(list) = &mut state.results else {
+fn load_more(state: &mut State, source: Source) -> Task<Message> {
+    let channel = state.channel.clone();
+    let listing = state.listing(source);
+    let Results::Loaded(list) = &mut listing.results else {
         return Task::none();
     };
     let Some(token) = list.next.clone() else {
@@ -471,13 +595,18 @@ fn load_more(state: &mut State) -> Task<Message> {
     if matches!(list.more, More::Loading) {
         return Task::none();
     }
+    let request = listing.request;
+    let done = move |result| Message::MoreDone(source, request, result);
+    let task = match (source, channel) {
+        (Source::Search, _) => Task::perform(youtube::search_more(token), done),
+        (Source::Channel, Some(channel)) => {
+            Task::perform(youtube::channel_more(channel, token), done)
+        }
+        (Source::Channel, None) => return Task::none(),
+    };
     list.more = More::Loading;
-    let id = state.search_id;
-    let (task, handle) = Task::perform(youtube::search_more(token), move |result| {
-        Message::MoreDone(id, result)
-    })
-    .abortable();
-    state.search_task = Some(handle.abort_on_drop());
+    let (task, handle) = task.abortable();
+    listing.task = Some(handle.abort_on_drop());
     task
 }
 
@@ -529,15 +658,22 @@ fn load_thumbnail(state: &mut State, id: VideoId) -> Task<Message> {
 
 /// Los vídeos de la pantalla actual.
 fn videos(state: &State) -> Vec<&Video> {
-    fn saved(collection: &Collection) -> Vec<&Video> {
+    fn saved(collection: &Collection<Saved>) -> Vec<&Video> {
         let items = collection.items().iter();
         items.map(|saved| &saved.video).collect()
     }
-    match (state.screen, &state.results) {
-        (Screen::Search, Results::Loaded(list)) => list.videos.iter().collect(),
-        (Screen::Search, _) => Vec::new(),
-        (Screen::Favorites, _) => saved(&state.favorites),
-        (Screen::History, _) => saved(&state.history),
+    fn loaded(listing: &Listing) -> Vec<&Video> {
+        match &listing.results {
+            Results::Loaded(list) => list.videos.iter().collect(),
+            _ => Vec::new(),
+        }
+    }
+    match state.screen {
+        Screen::Search => loaded(&state.search),
+        Screen::Channel => loaded(&state.channel_videos),
+        Screen::News => state.news.videos().iter().collect(),
+        Screen::Favorites => saved(&state.favorites),
+        Screen::History => saved(&state.history),
     }
 }
 
@@ -566,6 +702,8 @@ fn without_repeated(current: &[Video], new: Vec<Video>) -> Vec<Video> {
 fn view(state: &State) -> Element<'_, Message> {
     let main = match state.screen {
         Screen::Search => search_screen(state),
+        Screen::News => news_screen(state),
+        Screen::Channel => channel_screen(state),
         Screen::Favorites => favorites_screen(state),
         Screen::History => history_screen(state),
     };
@@ -585,7 +723,15 @@ fn view(state: &State) -> Element<'_, Message> {
         .align_y(Center);
         page = page.push(bar(notice.into()));
     }
-    row![sidebar(state.screen), page].into()
+    let channel = state
+        .channel
+        .as_ref()
+        .filter(|_| state.screen == Screen::Channel);
+    row![
+        sidebar(state.screen, state.subscriptions.items(), channel),
+        page
+    ]
+    .into()
 }
 
 /// Panel fijo al pie de la ventana.
@@ -620,10 +766,87 @@ fn search_screen(state: &State) -> Element<'_, Message> {
 
     // La segunda capa existe siempre: si no, el campo perdería el foco al salir.
     stack![
-        screen(search_bar.into(), results(state)),
+        screen(search_bar.into(), results(state, Source::Search)),
         suggestions(&state.suggestions, PAGE_PADDING, HEADER_HEIGHT)
     ]
     .into()
+}
+
+fn channel_screen(state: &State) -> Element<'_, Message> {
+    let Some(channel) = &state.channel else {
+        return hint("Elige un canal.".to_owned());
+    };
+    let subscribe = if state.subscriptions.contains(&channel.id) {
+        button("Cancelar suscripción").style(theme::outlined)
+    } else {
+        button("Suscribirse")
+    };
+    let header = row![
+        button("←")
+            .style(theme::plain)
+            .on_press(Message::Show(state.back)),
+        // El alto de una línea oculta lo que sobre de un nombre muy largo.
+        text(&channel.name)
+            .size(22)
+            .line_height(1.3)
+            .height(28)
+            .wrapping(text::Wrapping::WordOrGlyph)
+            .width(Fill),
+        subscribe.on_press_with(|| Message::ToggleSubscription(channel.clone())),
+    ]
+    .spacing(10)
+    .height(HEADER_HEIGHT)
+    .align_y(Center);
+    screen(header.into(), results(state, Source::Channel))
+}
+
+fn news_screen(state: &State) -> Element<'_, Message> {
+    let videos = state.news.videos();
+    let subscriptions = state.subscriptions.items();
+    let loading = state.news.task.is_some();
+    let mut header = row![title(Screen::News, videos.len())]
+        .spacing(8)
+        .align_y(Center);
+    if loading {
+        header = header.push(text("Actualizando…").style(theme::muted));
+    } else if !subscriptions.is_empty() {
+        header = header.push(
+            button("Actualizar")
+                .style(theme::plain)
+                .on_press(Message::RefreshNews(true)),
+        );
+    }
+    let header = header.height(HEADER_HEIGHT).into();
+
+    let problem = state.news.problem(subscriptions).map(|problem| {
+        row![
+            text(problem).size(14).style(text::danger).width(Fill),
+            button("Reintentar").on_press_maybe((!loading).then_some(Message::RefreshNews(false))),
+        ]
+        .spacing(16)
+        .align_y(Center)
+    });
+    let content = if subscriptions.is_empty() {
+        hint("Suscríbete a un canal desde su página para ver aquí sus vídeos.".to_owned())
+    } else if !videos.is_empty() {
+        video_grid(
+            videos.len(),
+            state.scroll.offset,
+            |index| card(state, &videos[index], videos[index].details()),
+            || space().height(8).into(),
+        )
+    } else if loading {
+        hint("Cargando novedades…".to_owned())
+    } else if problem.is_some() {
+        space().height(Fill).into()
+    } else {
+        hint("Tus canales no tienen vídeos.".to_owned())
+    };
+    let content = match problem {
+        Some(problem) => column![problem, content].spacing(12).into(),
+        None => content,
+    };
+    screen(header, content)
 }
 
 fn favorites_screen(state: &State) -> Element<'_, Message> {
@@ -719,42 +942,48 @@ fn card<'a>(state: &'a State, video: &'a Video, details: String) -> Card<'a> {
     }
 }
 
-fn results(state: &State) -> Element<'_, Message> {
-    match &state.results {
-        Results::Idle => hint("Busca un vídeo para empezar.".to_owned()),
-        Results::Loading => hint(format!("Buscando «{}»…", state.submitted)),
-        Results::Failed(error) => center(
+fn results(state: &State, source: Source) -> Element<'_, Message> {
+    let listing = match source {
+        Source::Search => &state.search,
+        Source::Channel => &state.channel_videos,
+    };
+    match (&listing.results, source) {
+        (Results::Idle, _) => hint("Busca un vídeo para empezar.".to_owned()),
+        (Results::Loading, Source::Search) => hint(format!("Buscando «{}»…", state.submitted)),
+        (Results::Loading, Source::Channel) => hint("Cargando vídeos…".to_owned()),
+        (Results::Failed(error), _) => center(
             column![
                 text(error.to_string()).center(),
-                button("Reintentar").on_press(Message::Retry),
+                button("Reintentar").on_press(Message::Retry(source)),
             ]
             .spacing(12)
             .align_x(Center),
         )
         .into(),
-        Results::Loaded(list) if list.videos.is_empty() => {
-            hint(format!("Sin resultados para «{}».", state.submitted))
-        }
-        Results::Loaded(list) => video_grid(
+        (Results::Loaded(list), _) if !list.videos.is_empty() => video_grid(
             list.videos.len(),
             state.scroll.offset,
             |index| card(state, &list.videos[index], list.videos[index].details()),
-            || load_more_footer(list),
+            move || load_more_footer(list, source),
         ),
+        (Results::Loaded(_), Source::Search) => {
+            hint(format!("Sin resultados para «{}».", state.submitted))
+        }
+        (Results::Loaded(_), Source::Channel) => hint("Este canal no tiene vídeos.".to_owned()),
     }
 }
 
-fn load_more_footer(list: &List) -> Element<'_, Message> {
+fn load_more_footer(list: &List, source: Source) -> Element<'_, Message> {
     let content: Element<'_, Message> = match &list.more {
-        _ if list.next.is_none() => text("No hay más resultados.").style(theme::muted).into(),
+        _ if list.next.is_none() => text("No hay más vídeos.").style(theme::muted).into(),
         More::Idle => button("Cargar más")
             .padding(10)
-            .on_press(Message::LoadMore)
+            .on_press(Message::LoadMore(source))
             .into(),
         More::Loading => text("Cargando más…").style(theme::muted).into(),
         More::Failed(error) => column![
             text(error.to_string()).center().style(text::danger),
-            button("Reintentar").on_press(Message::LoadMore),
+            button("Reintentar").on_press(Message::LoadMore(source)),
         ]
         .spacing(8)
         .align_x(Center)
@@ -789,6 +1018,7 @@ mod tests {
         Video {
             id: VideoId::try_from("5C_HPTJg5ek".to_owned()).unwrap(),
             title: "Rust".into(),
+            channel_id: None,
             channel_name: None,
             duration_s: None,
             published_text: None,
@@ -816,12 +1046,12 @@ mod tests {
         let mut state = State::default();
         send(&mut state, Message::QueryChanged("rust".into()));
         send(&mut state, Message::Search);
-        send(&mut state, Message::SearchDone(1, Ok(page)));
+        send(&mut state, Message::PageDone(Source::Search, 1, Ok(page)));
         state
     }
 
     fn list(state: &State) -> &List {
-        match &state.results {
+        match &state.search.results {
             Results::Loaded(list) => list,
             _ => panic!("no hay resultados"),
         }
@@ -837,7 +1067,7 @@ mod tests {
         let mut state = State::default();
         send(&mut state, Message::QueryChanged("  ".into()));
         send(&mut state, Message::Search);
-        assert!(matches!(state.results, Results::Idle));
+        assert!(matches!(state.search.results, Results::Idle));
     }
 
     #[test]
@@ -849,11 +1079,17 @@ mod tests {
         send(&mut state, Message::Search);
         send(
             &mut state,
-            Message::SearchDone(1, Ok(page(&["5C_HPTJg5ek"], None))),
+            Message::PageDone(Source::Search, 1, Ok(page(&["5C_HPTJg5ek"], None))),
         );
-        assert!(matches!(state.results, Results::Loading));
-        send(&mut state, Message::SearchDone(2, Err(Error::Network)));
-        assert!(matches!(state.results, Results::Failed(Error::Network)));
+        assert!(matches!(state.search.results, Results::Loading));
+        send(
+            &mut state,
+            Message::PageDone(Source::Search, 2, Err(Error::Network)),
+        );
+        assert!(matches!(
+            state.search.results,
+            Results::Failed(Error::Network)
+        ));
     }
 
     #[test]
@@ -862,9 +1098,9 @@ mod tests {
         send(&mut state, Message::QueryChanged(" uno ".into()));
         send(&mut state, Message::Search);
         send(&mut state, Message::QueryChanged("otra cosa".into()));
-        send(&mut state, Message::Retry);
+        send(&mut state, Message::Retry(Source::Search));
         assert_eq!(state.submitted, "uno");
-        assert!(matches!(state.results, Results::Loading));
+        assert!(matches!(state.search.results, Results::Loading));
     }
 
     #[test]
@@ -892,16 +1128,19 @@ mod tests {
             Some("t"),
         ));
         assert_eq!(list(&state).videos.len(), 2);
-        send(&mut state, Message::LoadMore);
+        send(&mut state, Message::LoadMore(Source::Search));
         assert!(matches!(list(&state).more, More::Loading));
-        send(&mut state, Message::MoreDone(1, Err(Error::Network)));
+        send(
+            &mut state,
+            Message::MoreDone(Source::Search, 1, Err(Error::Network)),
+        );
         assert!(matches!(list(&state).more, More::Failed(Error::Network)));
         assert_eq!(list(&state).videos.len(), 2, "un fallo no borra la lista");
-        send(&mut state, Message::LoadMore);
+        send(&mut state, Message::LoadMore(Source::Search));
         let more = page(&["bbbbbbbbbbb", "ccccccccccc"], None);
-        send(&mut state, Message::MoreDone(1, Ok(more)));
+        send(&mut state, Message::MoreDone(Source::Search, 1, Ok(more)));
         assert_eq!(list(&state).videos.len(), 3);
-        send(&mut state, Message::LoadMore);
+        send(&mut state, Message::LoadMore(Source::Search));
         assert!(
             matches!(list(&state).more, More::Idle),
             "no hay más páginas"
@@ -911,15 +1150,15 @@ mod tests {
     #[test]
     fn descarta_la_pagina_de_una_busqueda_anterior() {
         let mut state = with_results(page(&["aaaaaaaaaaa"], Some("t")));
-        send(&mut state, Message::LoadMore);
+        send(&mut state, Message::LoadMore(Source::Search));
         send(&mut state, Message::Search);
         send(
             &mut state,
-            Message::SearchDone(2, Ok(page(&["bbbbbbbbbbb"], None))),
+            Message::PageDone(Source::Search, 2, Ok(page(&["bbbbbbbbbbb"], None))),
         );
         send(
             &mut state,
-            Message::MoreDone(1, Ok(page(&["ccccccccccc"], None))),
+            Message::MoreDone(Source::Search, 1, Ok(page(&["ccccccccccc"], None))),
         );
         assert_eq!(list(&state).videos.len(), 1);
     }
@@ -1024,6 +1263,63 @@ mod tests {
         send(&mut state, Message::Scrolled(300.0, 1..9));
         assert!(!state.thumbnails.loading.contains_key(&ids[0]));
         assert!(state.thumbnails.loading.contains_key(&ids[1]));
+    }
+
+    fn channel(n: u8) -> Channel {
+        Channel {
+            id: ChannelId::try_from(format!("UC{n:022}")).unwrap(),
+            name: format!("Canal {n}"),
+        }
+    }
+
+    #[test]
+    fn el_canal_no_pisa_la_busqueda_y_se_puede_volver() {
+        let mut state = with_results(page(&["aaaaaaaaaaa"], None));
+        send(&mut state, Message::Scrolled(500.0, 0..1));
+        send(&mut state, Message::OpenChannel(channel(1)));
+        assert!(state.screen == Screen::Channel && state.scroll.offset == 0.0);
+        send(&mut state, Message::OpenChannel(channel(2)));
+        let late = Ok(page(&["bbbbbbbbbbb"], None));
+        send(&mut state, Message::PageDone(Source::Channel, 1, late));
+        assert!(
+            matches!(state.channel_videos.results, Results::Loading),
+            "la respuesta del canal anterior se ignora"
+        );
+        let back = state.back;
+        send(&mut state, Message::Show(back));
+        assert!(state.screen == Screen::Search && state.scroll.offset == 500.0);
+        assert_eq!(list(&state).videos.len(), 1);
+    }
+
+    #[test]
+    fn suscribirse_mientras_cargan_las_novedades() {
+        let mut state = State {
+            subscriptions: Collection::in_memory(10),
+            ..State::default()
+        };
+        send(&mut state, Message::Show(Screen::News));
+        assert!(state.news.task.is_none(), "sin canales no se consulta");
+        send(&mut state, Message::ToggleSubscription(channel(1)));
+        send(&mut state, Message::RefreshNews(false));
+        assert_eq!(state.news.request, 1);
+        send(&mut state, Message::ToggleSubscription(channel(2)));
+        send(&mut state, Message::RefreshNews(false));
+        assert_eq!(state.news.request, 1, "una sola consulta a la vez");
+
+        let videos = Ok(page(&["aaaaaaaaaaa"], None));
+        send(
+            &mut state,
+            Message::NewsDone(1, vec![(channel(1).id, videos)]),
+        );
+        assert_eq!(state.news.videos().len(), 1);
+        assert_eq!(state.news.request, 2, "ahora pide el canal nuevo");
+        let failed = vec![(channel(2).id, Err(Error::Network))];
+        send(&mut state, Message::NewsDone(2, failed));
+        assert_eq!(state.news.videos().len(), 1, "el fallo no borra lo demás");
+        assert!(state.news.task.is_none(), "no insiste solo");
+
+        send(&mut state, Message::ToggleSubscription(channel(1)));
+        assert!(state.news.videos().is_empty());
     }
 
     /// Maneja la aplicación entera, con sus tareas y procesos, pero sin ventana.
@@ -1139,6 +1435,22 @@ mod tests {
             app.wait_for("★", 1);
             assert!(app.run("click \"Historial\""));
             app.wait_for("Visto hace un momento", 1);
+
+            // Canal, suscripción y novedades.
+            assert!(app.run("click \"Fireship\""));
+            app.wait_for("Suscribirse", 1);
+            app.wait_for("Cargar más", 15);
+            assert!(app.run("click \"Cargar más\""));
+            app.wait_for("Cargando más…", 1);
+            app.wait_for("Cargar más", 15);
+            assert!(app.run("click \"Suscribirse\""));
+            app.wait_for("Cancelar suscripción", 1);
+            assert!(app.run("click \"←\""));
+            app.wait_for("Visto hace un momento", 1);
+            assert!(app.run("click \"Novedades\""));
+            app.wait_for("Cargando novedades…", 1);
+            app.wait_for("Actualizar", 15);
+            assert!(!app.run("expect \"Tus canales no tienen vídeos.\""));
             // Da tiempo a escribir en el otro hilo.
             std::thread::sleep(Duration::from_secs(1));
 
@@ -1147,7 +1459,28 @@ mod tests {
             assert!(players().is_empty(), "mpv debe cerrarse con Fastube");
 
             // Otra sesión: todo sigue ahí.
+            // Una de las suscripciones es de un canal que no existe.
+            let file = data.join("subscriptions.json");
+            let json = std::fs::read_to_string(&file).unwrap();
+            let lost =
+                r#"[{"channel":{"id":"UCaaaaaaaaaaaaaaaaaaaaaa","name":"Perdido"},"at":1},{"#;
+            assert!(json.contains("Fireship"));
+            std::fs::write(&file, json.replacen("[{", lost, 1)).unwrap();
             let mut app = App::start(application(Some(data.clone())));
+            assert!(app.run("click \"Novedades\""));
+            let problem = "No se pudo cargar «Perdido». Este canal ya no está disponible.";
+            app.wait_for(problem, 15);
+            assert!(!app.run("expect \"Tus canales no tienen vídeos.\""));
+            assert!(app.run("click \"Perdido\""));
+            app.wait_for("Este canal ya no está disponible.", 15);
+            assert!(app.run("click \"Cancelar suscripción\""));
+            app.wait_for("Suscribirse", 1);
+            assert!(app.run("click \"Novedades\""));
+            assert!(!app.run(&format!("expect \"{problem}\"")));
+            assert!(app.run("click \"Fireship\""));
+            app.wait_for("Cancelar suscripción", 1);
+            app.wait_for("Cargar más", 15);
+
             assert!(app.run("click \"Historial\""));
             app.wait_for("Visto hace un momento", 1);
             assert!(app.run("click \"Favoritos\""));

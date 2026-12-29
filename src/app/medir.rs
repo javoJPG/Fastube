@@ -1,7 +1,8 @@
 //! Mide la ventana real con más de 100 resultados:
 //! `cargo run --release --features medir -- medir`
 //!
-//! Con `medir historial` mide el historial lleno.
+//! Con `medir historial` mide el historial lleno y 200 suscripciones, y con
+//! `medir novedades`, las de los canales de esos vídeos y uno que no existe.
 
 use std::os::windows::process::CommandExt;
 use std::process::Command;
@@ -98,7 +99,7 @@ fn report(run: &Run) {
 }
 
 /// Historial lleno: arriba los vídeos reales y debajo otros inventados.
-fn history(videos: &[Video]) -> Collection {
+fn history(videos: &[Video]) -> Collection<Saved> {
     let mut history = Collection::in_memory(MAX_HISTORY);
     for n in 0..MAX_HISTORY - videos.len() {
         let video = Video {
@@ -106,12 +107,41 @@ fn history(videos: &[Video]) -> Collection {
             thumbnail: None,
             ..videos[n % videos.len()].clone()
         };
-        history.put(&video, n as u64);
+        history.put(Saved::new(&video, n as u64));
     }
     for video in videos.iter().rev() {
-        history.put(video, storage::now());
+        history.put(Saved::new(video, storage::now()));
     }
     history
+}
+
+type Answers = Vec<(ChannelId, Result<Page, Error>)>;
+
+fn real_news(videos: &[Video]) -> (Vec<Subscription>, Answers) {
+    let mut channels = vec![Channel {
+        id: ChannelId::try_from("UCaaaaaaaaaaaaaaaaaaaaaa".to_owned()).unwrap(),
+        name: "No existe".to_owned(),
+    }];
+    for channel in videos.iter().filter_map(Video::channel) {
+        if !channels.contains(&channel) {
+            channels.push(channel);
+        }
+    }
+    let start = Instant::now();
+    let news = tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(youtube::channels(channels.clone()));
+    let failed = news.iter().filter(|(_, result)| result.is_err()).count();
+    println!(
+        "{} canales en {:.1?}, {failed} con fallos",
+        news.len(),
+        start.elapsed()
+    );
+    let subscriptions = channels
+        .into_iter()
+        .map(|channel| Subscription { channel, at: 0 })
+        .collect();
+    (subscriptions, news)
 }
 
 pub fn run() -> iced::Result {
@@ -130,14 +160,35 @@ pub fn run() -> iced::Result {
         }
         videos
     });
-    let full_history = std::env::args().nth(2).as_deref() == Some("historial");
+    let mode = std::env::args().nth(2).unwrap_or_default();
+    let (subscriptions, news) = match mode.as_str() {
+        "novedades" => real_news(&videos),
+        _ => Default::default(),
+    };
     let boot = move || {
-        let mut state = State::default();
-        if full_history {
+        let mut state = State {
+            subscriptions: Collection::in_memory(MAX_SUBSCRIPTIONS),
+            ..State::default()
+        };
+        if mode == "novedades" {
+            state.screen = Screen::News;
+            for subscription in subscriptions.iter().rev() {
+                state.subscriptions.put(subscription.clone());
+            }
+            state
+                .news
+                .receive(news.clone(), &subscriptions, storage::now());
+        } else if mode == "historial" {
             state.screen = Screen::History;
             state.history = history(&videos);
+            for n in 0..200 {
+                let id = ChannelId::try_from(format!("UC{n:022}")).unwrap();
+                let name = format!("Canal con un nombre largo {n}");
+                let channel = Channel { id, name };
+                state.subscriptions.put(Subscription { channel, at: 0 });
+            }
         } else {
-            state.results = Results::Loaded(List {
+            state.search.results = Results::Loaded(List {
                 videos: videos.clone(),
                 next: None,
                 more: More::Idle,
