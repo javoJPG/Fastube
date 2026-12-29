@@ -408,7 +408,7 @@ mod tests {
             command
         };
         let fails = node("throw new Error('roto')");
-        let end = run(fails, b"{}", TIMEOUT, |_| {}).aTIMEOUT;
+        let end = run(fails, b"{}", TIMEOUT, |_| {}).await;
         assert!(matches!(end, Err(Error::Extractor(e)) if e.contains("roto")));
 
         // Node ya ha arrancado una vez: la primera puede tardar varios segundos.
