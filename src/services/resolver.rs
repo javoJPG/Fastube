@@ -150,6 +150,13 @@ impl Resolver {
         self.answer(id, quality).await
     }
 
+    /// Empieza de cero, porque ha cambiado algún programa.
+    pub fn reset(&self) {
+        let mut inner = self.lock();
+        inner.spare = None;
+        inner.answers.clear();
+    }
+
     /// Olvida lo consultado, porque no sirvió.
     pub fn forget(&self, id: &VideoId, quality: Quality) {
         self.lock().answers.pop(&(id.clone(), quality));

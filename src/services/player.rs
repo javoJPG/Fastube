@@ -11,7 +11,7 @@ use iced::futures::channel::mpsc::{Sender, UnboundedReceiver};
 use iced::futures::future::{BoxFuture, pending, ready};
 use iced::futures::{FutureExt, SinkExt, Stream, StreamExt};
 use iced::stream;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
@@ -30,7 +30,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const EXIT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Altura máxima de la imagen.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "u16", into = "u16")]
 pub struct Quality(u16);
 
 impl Quality {
@@ -46,6 +47,21 @@ impl Quality {
     /// Para `yt-dlp`.
     pub fn format(self) -> String {
         format!("bv*[height<={0}]+ba/b[height<={0}]", self.0)
+    }
+}
+
+impl TryFrom<u16> for Quality {
+    type Error = &'static str;
+
+    fn try_from(height: u16) -> Result<Self, Self::Error> {
+        let known = Self::ALL.contains(&Self(height));
+        known.then_some(Self(height)).ok_or("calidad no válida")
+    }
+}
+
+impl From<Quality> for u16 {
+    fn from(quality: Quality) -> Self {
+        quality.0
     }
 }
 
@@ -646,7 +662,7 @@ mod tests {
                 }
             }
         };
-        timeout(Duration::from_secs(20), search)
+        timeout(Duration::from_secs(30), search)
             .await
             .expect("mpv no avisa")
     }
@@ -735,6 +751,25 @@ mod tests {
         until(&mut events, |e| *e == Event::Playing(2)).await;
         println!("ya consultado: {:.1?}", time.elapsed());
         assert!(time.elapsed() < Duration::from_secs(4));
+    }
+
+    /// No tienen duración, y solo se abren por la vía lenta.
+    #[tokio::test]
+    #[ignore = "usa la red y abre mpv"]
+    async fn abre_un_directo() {
+        let _turn = ONE_MPV.lock().await;
+        let page = crate::services::youtube::search("live news stream 24/7".into()).await;
+        let videos = page.unwrap().videos;
+        let live = videos.iter().find(|video| video.duration_s.is_none());
+        let (send, mut events) = start();
+        let load = Load::new(1, live.expect("ningún directo"), Quality(360), 0);
+        send.unbounded_send(Command::Load(load)).unwrap();
+        until(&mut events, |e| *e == Event::Playing(1)).await;
+        until(
+            &mut events,
+            |e| matches!(e, Event::Status(1, s) if !s.buffering),
+        )
+        .await;
     }
 
     #[tokio::test]

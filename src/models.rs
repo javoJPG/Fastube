@@ -1,6 +1,25 @@
 use serde::{Deserialize, Deserializer, Serialize};
 
+use crate::services::player::Quality;
+use crate::services::tools::Paths;
 use crate::storage::Entry;
+
+/// Lo que se elige en Ajustes. Lo que falte en el archivo queda por defecto.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub quality: Quality,
+    pub programs: Paths,
+}
+
+/// Solo hay una, así que no necesita nada que la distinga.
+impl Entry for Config {
+    type Id = ();
+
+    fn id(&self) -> &() {
+        &()
+    }
+}
 
 /// Identificador de YouTube ya validado: se puede usar para construir una URL.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]

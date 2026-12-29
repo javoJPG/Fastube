@@ -10,17 +10,18 @@ use iced::widget::scrollable::AbsoluteOffset;
 use iced::widget::{
     button, center, column, container, operation, row, space, stack, text, text_input,
 };
-use iced::{Center, Element, Event, Fill, Task, event, keyboard, task, window};
+use iced::{Center, Element, Event, Fill, Task, clipboard, event, keyboard, task, window};
 use lru::LruCache;
 
-use crate::error::Error;
-use crate::models::{Channel, ChannelId, Saved, Subscription, Video, VideoId, time_ago};
+use crate::error::{Error, Tool};
+use crate::models::{Channel, ChannelId, Config, Saved, Subscription, Video, VideoId, time_ago};
 use crate::services::player::{Command, Load, Quality};
 use crate::services::resolver::Resolver;
 use crate::services::youtube::Page;
-use crate::services::{player, thumbnails, youtube};
+use crate::services::{player, thumbnails, tools, youtube};
 use crate::storage::{self, Collection, Entry};
 use crate::ui::player_bar::player_bar;
+use crate::ui::settings::{Program, settings};
 use crate::ui::sidebar::sidebar;
 use crate::ui::suggestions::suggestions;
 use crate::ui::theme;
@@ -32,6 +33,9 @@ use news::News;
 pub mod medir;
 mod news;
 
+/// Píxeles RGBA; los genera `assets/icon.ps1`.
+const ICON: &[u8] = include_bytes!("../assets/icon.rgba");
+const ICON_SIDE: u32 = 64;
 const SEARCH_INPUT: &str = "search";
 const PAGE_PADDING: f32 = 16.0;
 const HEADER_HEIGHT: f32 = 42.0;
@@ -53,6 +57,7 @@ pub enum Screen {
     News,
     Favorites,
     History,
+    Settings,
     /// Los vídeos de un canal; se llega desde una tarjeta o una suscripción.
     Channel,
 }
@@ -64,6 +69,7 @@ impl Screen {
             Self::News => "Novedades",
             Self::Favorites => "Favoritos",
             Self::History => "Historial",
+            Self::Settings => "Ajustes",
             Self::Channel => "Canal",
         }
     }
@@ -75,6 +81,11 @@ struct State {
     history: Collection<Saved>,
     favorites: Collection<Saved>,
     subscriptions: Collection<Subscription>,
+    config: Config,
+    /// Donde se guarda `config`.
+    config_file: Collection<Config>,
+    /// En el orden de [`Tool::ALL`].
+    programs: [Program; 3],
     /// Se ha pedido borrar el historial y falta confirmarlo.
     confirm_clear: bool,
     /// Problemas al leer o guardar los datos.
@@ -100,7 +111,6 @@ struct State {
     playback: Option<Playback>,
     /// Número del último vídeo pedido a `mpv`.
     load_id: u64,
-    quality: Quality,
     /// Vídeos que se verán a continuación.
     queue: VecDeque<Video>,
     show_queue: bool,
@@ -240,6 +250,14 @@ pub enum Message {
     Seeking(u32),
     SeekReleased,
     QualityChosen(Quality),
+    /// Qué programas se han encontrado, en el orden de [`Tool::ALL`].
+    ProgramsFound(Vec<Result<PathBuf, Error>>),
+    PathWritten(Tool, String),
+    PathSubmitted(Tool),
+    /// Vuelve a buscar el programa por su cuenta.
+    PathCleared(Tool),
+    PathChecked(Tool, Result<Option<PathBuf>, String>),
+    CopyInstallCommand(Tool),
     ToggleQueued(Video),
     ClearQueue,
     ShowQueue(bool),
@@ -258,7 +276,11 @@ fn application(
         .theme(|_: &State| theme::fastube())
         .style(|state, theme| theme::page(theme, state.scroll.repaint))
         .subscription(subscription)
-        .window_size((1100.0, 720.0))
+        .window(window::Settings {
+            size: iced::Size::new(1100.0, 720.0),
+            icon: window::icon::from_rgba(ICON.to_vec(), ICON_SIDE, ICON_SIDE).ok(),
+            ..window::Settings::default()
+        })
         // Antes de salir se guarda lo que falte.
         .exit_on_close_request(false)
 }
@@ -270,14 +292,24 @@ fn boot(data: Option<&Path>) -> (State, Task<Message>) {
             let (favorites, favorites_notice) = Collection::open(dir, "favorites", MAX_FAVORITES);
             let (subscriptions, subscriptions_notice) =
                 Collection::open(dir, "subscriptions", MAX_SUBSCRIPTIONS);
+            let (config_file, config_notice) = Collection::open(dir, "config", 1);
+            let config: Config = config_file.items().first().cloned().unwrap_or_default();
+            tools::use_paths(config.programs.clone());
             State {
+                config,
+                config_file,
                 history,
                 favorites,
                 subscriptions,
-                notices: [history_notice, favorites_notice, subscriptions_notice]
-                    .into_iter()
-                    .flatten()
-                    .collect(),
+                notices: [
+                    config_notice,
+                    history_notice,
+                    favorites_notice,
+                    subscriptions_notice,
+                ]
+                .into_iter()
+                .flatten()
+                .collect(),
                 ..State::default()
             }
         }
@@ -349,6 +381,7 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
             flush(&state.history);
             flush(&state.favorites);
             flush(&state.subscriptions);
+            flush(&state.config_file);
             iced::exit()
         }
         Message::QueryChanged(query) => {
@@ -495,22 +528,50 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::QualityChosen(quality) => {
-            if quality == state.quality {
+            if quality == state.config.quality {
                 return Task::none();
             }
-            state.quality = quality;
+            state.config.quality = quality;
+            let saved = save_config(state);
             // Hay que volver a abrir el vídeo; sigue por donde iba.
-            let Some(playback) = &state.playback else {
-                return prepare_player(state);
+            let start = state.playback.as_ref().and_then(|p| match &p.state {
+                PlaybackState::Playing(status) => Some((p.video.clone(), status.position)),
+                PlaybackState::Opening => Some((p.video.clone(), p.start)),
+                PlaybackState::Failed(_) => None,
+            });
+            let next = match start {
+                Some((video, start)) => play(state, video, start),
+                None => prepare_player(state),
             };
-            let start = match &playback.state {
-                PlaybackState::Playing(status) => status.position,
-                PlaybackState::Opening => playback.start,
-                PlaybackState::Failed(_) => return prepare_player(state),
-            };
-            let video = playback.video.clone();
-            play(state, video, start)
+            Task::batch([saved, next])
         }
+        Message::ProgramsFound(found) => {
+            for (program, found) in state.programs.iter_mut().zip(found) {
+                program.found = Some(found);
+            }
+            Task::none()
+        }
+        Message::PathWritten(tool, written) => {
+            let program = state.program(tool);
+            program.written = written;
+            program.problem = None;
+            Task::none()
+        }
+        Message::PathSubmitted(tool) => {
+            let written = state.program(tool).written.clone();
+            Task::future(async move {
+                let check = tokio::task::spawn_blocking(move || tools::check_path(tool, &written));
+                let result = check.await.unwrap_or_else(|e| Err(e.to_string()));
+                Message::PathChecked(tool, result)
+            })
+        }
+        Message::PathCleared(tool) => use_program(state, tool, None),
+        Message::PathChecked(tool, Ok(path)) => use_program(state, tool, path),
+        Message::PathChecked(tool, Err(problem)) => {
+            state.program(tool).problem = Some(problem);
+            Task::none()
+        }
+        Message::CopyInstallCommand(tool) => clipboard::write(tool.install_command().to_owned()),
         Message::ToggleQueued(video) => {
             let total = state.queue.len();
             state.queue.retain(|queued| queued.id != video.id);
@@ -531,6 +592,11 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
 }
 
 impl State {
+    fn program(&mut self, tool: Tool) -> &mut Program {
+        let index = Tool::ALL.iter().position(|other| *other == tool);
+        &mut self.programs[index.unwrap_or_default()]
+    }
+
     fn playing(&mut self) -> Option<&mut player::Status> {
         match &mut self.playback.as_mut()?.state {
             PlaybackState::Playing(status) => Some(status),
@@ -546,10 +612,44 @@ impl State {
     }
 }
 
+/// Cambia la ruta de un programa; `None` es buscarlo solo.
+fn use_program(state: &mut State, tool: Tool, path: Option<PathBuf>) -> Task<Message> {
+    state.config.programs.set(tool, path);
+    tools::use_paths(state.config.programs.clone());
+    state.resolver.reset();
+    let saved = save_config(state);
+    write_path(state, tool);
+    Task::batch([saved, find_programs()])
+}
+
+/// Escribe en el campo la ruta que se está usando.
+fn write_path(state: &mut State, tool: Tool) {
+    let path = state.config.programs.get(tool);
+    let written = path.map(|path| path.display().to_string());
+    let program = state.program(tool);
+    program.written = written.unwrap_or_default();
+    program.problem = None;
+}
+
+fn find_programs() -> Task<Message> {
+    Task::future(async {
+        let search = tokio::task::spawn_blocking(|| {
+            let tools = tools::Tools::detect();
+            Tool::ALL.map(|tool| tools.find(tool)).to_vec()
+        });
+        Message::ProgramsFound(search.await.unwrap_or_default())
+    })
+}
+
+fn save_config(state: &mut State) -> Task<Message> {
+    state.config_file.put(state.config.clone());
+    save(&state.config_file)
+}
+
 /// Reproduce el vídeo en el `mpv` abierto, o abre uno.
 fn play(state: &mut State, video: Video, start: u32) -> Task<Message> {
     state.load_id += 1;
-    let load = Load::new(state.load_id, &video, state.quality, start);
+    let load = Load::new(state.load_id, &video, state.config.quality, start);
     state.playback = Some(Playback {
         video,
         load: state.load_id,
@@ -583,12 +683,12 @@ fn prepare_player(state: &State) -> Task<Message> {
     if videos(state).is_empty() {
         return Task::none();
     }
-    Task::future(state.resolver.clone().warm(state.quality)).discard()
+    Task::future(state.resolver.clone().warm(state.config.quality)).discard()
 }
 
 /// Consulta el siguiente de la cola mientras se ve el actual.
 fn prepare_next(state: &mut State) -> Task<Message> {
-    let quality = state.quality;
+    let quality = state.config.quality;
     let resolver = state.resolver.clone();
     match state.queue.front() {
         Some(video) if video.duration_s.is_some() => {
@@ -673,6 +773,12 @@ fn show(state: &mut State, screen: Screen) -> Task<Message> {
     match screen {
         Screen::Search => Task::batch([scroll, operation::focus(SEARCH_INPUT)]),
         Screen::News => Task::batch([scroll, refresh_news(state)]),
+        Screen::Settings => {
+            for tool in Tool::ALL {
+                write_path(state, tool);
+            }
+            Task::batch([scroll, find_programs()])
+        }
         _ => scroll,
     }
 }
@@ -855,6 +961,7 @@ fn videos(state: &State) -> Vec<&Video> {
         Screen::News => state.news.videos().iter().collect(),
         Screen::Favorites => saved(&state.favorites),
         Screen::History => saved(&state.history),
+        Screen::Settings => Vec::new(),
     }
 }
 
@@ -887,6 +994,7 @@ fn view(state: &State) -> Element<'_, Message> {
         Screen::Channel => channel_screen(state),
         Screen::Favorites => favorites_screen(state),
         Screen::History => history_screen(state),
+        Screen::Settings => settings_screen(state),
     };
     let mut page = column![main];
     if state.playback.is_some() || !state.queue.is_empty() {
@@ -894,7 +1002,7 @@ fn view(state: &State) -> Element<'_, Message> {
             state.playback.as_ref(),
             &state.queue,
             state.show_queue,
-            state.quality,
+            state.config.quality,
         )));
     }
     if !state.notices.is_empty() {
@@ -1080,6 +1188,13 @@ fn history_screen(state: &State) -> Element<'_, Message> {
     screen(header.height(HEADER_HEIGHT).into(), content)
 }
 
+fn settings_screen(state: &State) -> Element<'_, Message> {
+    let title = container(text(Screen::Settings.name()).size(22))
+        .height(HEADER_HEIGHT)
+        .align_y(Center);
+    screen(title.into(), settings(&state.config, &state.programs))
+}
+
 fn screen<'a>(header: Element<'a, Message>, content: Element<'a, Message>) -> Element<'a, Message> {
     column![header, content]
         .spacing(12)
@@ -1230,6 +1345,47 @@ mod tests {
     fn send(state: &mut State, message: Message) {
         // Las tareas no se ejecutan: solo se comprueba el estado.
         let _ = update(state, message);
+    }
+
+    #[test]
+    fn los_ajustes_sobreviven_al_cierre() {
+        let dir = std::env::temp_dir().join(format!("fastube-ajustes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (mut state, _) = boot(Some(&dir));
+        assert_eq!(state.config, Config::default());
+        let quality = Quality::ALL[3];
+        send(&mut state, Message::QualityChosen(quality));
+        flush(&state.config_file);
+        let (state, _) = boot(Some(&dir));
+        assert_eq!(state.config.quality, quality);
+        assert!(state.notices.is_empty());
+
+        // Una calidad inventada: se avisa, se guarda copia y se sigue.
+        let file = dir.join("config.json");
+        let json = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, json.replace("720", "721")).unwrap();
+        let (state, _) = boot(Some(&dir));
+        assert_eq!(state.config, Config::default());
+        assert_eq!(state.notices.len(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn una_ruta_que_no_vale_no_se_guarda() {
+        let mut state = State::default();
+        send(&mut state, Message::Show(Screen::Settings));
+        let written = Message::PathWritten(Tool::YtDlp, "x".into());
+        send(&mut state, written.clone());
+        let problem = Err("No existe x.".to_owned());
+        send(&mut state, Message::PathChecked(Tool::YtDlp, problem));
+        assert!(state.program(Tool::YtDlp).problem.is_some());
+        assert_eq!(state.config, Config::default());
+        send(&mut state, written);
+        assert!(
+            state.program(Tool::YtDlp).problem.is_none(),
+            "se está corrigiendo"
+        );
+        assert_eq!(state.program(Tool::Mpv).written, "");
     }
 
     #[test]
@@ -1602,7 +1758,9 @@ mod tests {
         use iced_test::{Emulator, Instruction};
 
         use super::application;
+        use crate::error::Tool;
         use crate::services::CREATE_NO_WINDOW;
+        use crate::services::tools::Tools;
 
         struct App<P: iced::Program + 'static> {
             program: P,
@@ -1769,8 +1927,33 @@ mod tests {
             app.wait_for("Cargando novedades…", 1);
             app.wait_for("Actualizar", 15);
             assert!(!app.run("expect \"Tus canales no tienen vídeos.\""));
-            // Da tiempo a escribir en el otro hilo.
-            std::thread::sleep(Duration::from_secs(1));
+
+            // Ajustes: elegir a mano el mismo `mpv` que ya se usa.
+            let mpv = Tools::detect().find(Tool::Mpv).unwrap();
+            let escaped = mpv.display().to_string().escape_default().to_string();
+            assert!(app.run("click \"Ajustes\""));
+            app.wait_for(&format!("En uso: {escaped}"), 2);
+            assert!(app.run("click (480, 310)"));
+            assert!(app.run("type \"C:\\\\no-existe\""));
+            assert!(app.run("click \"Usar\""));
+            app.wait_for("El archivo tiene que ser mpv.exe.", 2);
+            assert!(app.run("click (480, 310)"));
+            for _ in 0.."C:\\no-existe".len() {
+                assert!(app.run("type backspace"));
+            }
+            assert!(app.run(&format!("type \"{escaped}\"")));
+            assert!(app.run("click \"Usar\""));
+            // Sin atender a la aplicación, no llegaría a guardarlo.
+            let start = Instant::now();
+            let config = loop {
+                assert!(app.run("expect \"mpv\""));
+                if let Ok(config) = std::fs::read_to_string(data.join("config.json")) {
+                    break config;
+                }
+                assert!(start.elapsed() < Duration::from_secs(3), "no se guarda");
+                std::thread::sleep(Duration::from_millis(100));
+            };
+            assert!(config.contains(&escaped), "{config}");
 
             drop(app);
             std::thread::sleep(Duration::from_secs(1));
@@ -1785,6 +1968,8 @@ mod tests {
             assert!(json.contains("Fireship"));
             std::fs::write(&file, json.replacen("[{", lost, 1)).unwrap();
             let mut app = App::start(application(Some(data.clone())));
+            assert!(app.run("click \"Ajustes\""));
+            app.wait_for(&format!("En uso: {escaped}"), 2);
             assert!(app.run("click \"Novedades\""));
             let problem = "No se pudo cargar «Perdido». Este canal ya no está disponible.";
             app.wait_for(problem, 15);

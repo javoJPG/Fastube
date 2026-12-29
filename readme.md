@@ -20,12 +20,13 @@ Aplicación de escritorio para Windows 11, *local-first* y de uso personal. Sin 
 
 | Objetivo | Meta | Cómo se mide |
 | :--- | :--- | :--- |
-| RAM de `fastube.exe` en reposo | `< 80 MB` (medido: unos 9 MB) | Administrador de tareas, compilación *release*. No incluye `mpv` ni Node, que son otros procesos |
+| RAM de `fastube.exe` en reposo | `< 80 MB` (medido: 11 MB) | Administrador de tareas, compilación *release*. No incluye `mpv` ni Node, que son otros procesos |
 | RAM de Node al consultar | Unos 85–95 MB durante 1–1,5 s (medido); 0 en reposo | El proceso se cierra al responder |
 | RAM de `yt-dlp` en espera | Unos 40 MB (medido) | Hay uno desde que se muestran vídeos hasta cerrar Fastube |
-| RAM tras cargar 100 resultados | `< 150 MB` (medido: 46 MB) | Igual, después de recorrer toda la lista |
+| RAM tras cargar 100 resultados | `< 150 MB` (medido: 37 MB) | Igual, después de recorrer toda la lista |
 | Fluidez | Sin tirones al desplazarse; la UI nunca espera a la red ni al disco | Prueba manual con 100 tarjetas |
-| CPU en reposo | Cercana a 0 % | Administrador de tareas |
+| CPU en reposo | Cercana a 0 % (medido: 47 ms en 15 s, un 0,3 % de un núcleo) | Administrador de tareas |
+| Arranque | Sin meta (medido: menos de 0,2 s) | La primera vez que se abre un `.exe` nuevo tarda 1–4 s, probablemente por el antivirus |
 
 `iced` dibuja cuando algo cambia, así que no se persigue una tasa fija de FPS.
 
@@ -101,23 +102,29 @@ Cada dependencia se añade en la fase que la necesita; la fase 0 solo usa `iced`
 ```toml
 [package]
 name = "fastube"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 rust-version = "1.88"
 
+[features]
+# Añade `fastube medir`, que mide la fluidez y la RAM.
+medir = []
+
 [dependencies]
 iced = { version = "0.14", default-features = false, features = ["tiny-skia", "crisp", "web-colors", "tokio", "image-without-codecs"] }
-tokio = { version = "1", features = ["fs", "io-util", "net", "process", "sync", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
-image = { version = "0.25", default-features = false, features = ["jpeg", "webp", "png"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "webp"] }
 lru = "0.19"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 directories = "6"
-tempfile = "3"
 
 [build-dependencies]
 winresource = "0.1"
+
+[dev-dependencies]
+iced_test = "0.14"
 
 [profile.release]
 lto = "thin"
@@ -198,7 +205,10 @@ Fastube/
 │   ├── test/                # Pruebas unitarias y de red
 │   └── dist/extractor.mjs   # Empaquetado; se guarda en el repositorio
 ├── assets/
-│   └── icon.ico
+│   ├── icon.ps1             # Dibuja los dos iconos
+│   ├── icon.ico             # Para el .exe
+│   ├── icon.rgba            # Para la ventana
+│   └── fastube.manifest     # Nitidez en pantallas con escala y rutas largas
 └── src/
     ├── main.rs              # Ventana y arranque de iced
     ├── app.rs               # State, Message, update, view, subscription
@@ -219,6 +229,7 @@ Fastube/
     └── ui/
         ├── mod.rs
         ├── theme.rs
+        ├── settings.rs      # Calidad y rutas de los programas
         ├── sidebar.rs
         ├── suggestions.rs
         ├── video_grid.rs    # Rejilla que solo construye las tarjetas a la vista
@@ -255,9 +266,10 @@ Los archivos se crean en la fase que los necesita, no todos al principio.
 * Al cerrar Fastube se cierra `mpv`.
 * El inicio se detecta con el aviso `playback-restart`, y el motivo de un fallo llega por el mismo canal con `request_log_messages`.
 * Argumentos base: `--hwdec=auto-safe`, `--force-window=immediate`, `--ytdl-raw-options=js-runtimes=node`.
-* Calidad mediante la opción `ytdl-format` de cada `loadfile`, por ejemplo `bv*[height<=1080]+ba/b[height<=1080]`. Cambiarla vuelve a abrir el vídeo por donde iba. Aún no se guarda: se hará con los ajustes de la fase 6.
+* Calidad mediante la opción `ytdl-format` de cada `loadfile`, por ejemplo `bv*[height<=1080]+ba/b[height<=1080]`. Cambiarla vuelve a abrir el vídeo por donde iba. Se guarda en `config.json`.
 * Los argumentos se pasan por separado con `Command`, sin shell, y la URL se construye a partir de un ID validado.
 * Si falta `mpv`, `yt-dlp` o Node 22 o superior, se muestra un aviso con el comando de instalación. Ajustes permite indicar sus rutas.
+* La ruta elegida tiene que acabar en `mpv.exe`, `yt-dlp.exe` o `node.exe`; también vale la carpeta. Si deja de existir, se vuelve a buscar el programa y Ajustes lo avisa.
 
 **Datos**
 * `%APPDATA%\Fastube\`: `config.json`, `history.json`, `favorites.json`, `subscriptions.json`.
@@ -334,10 +346,24 @@ Cada fase termina con la aplicación funcionando. No se empieza la siguiente sin
 **Arranque de los vídeos, 2026-12-29:** de 12–13 s a unos 3–5 s, y menos de 0,5 s si es el siguiente de la cola. Cerca de uno de cada cuatro necesita repetir la consulta y tarda unos 3 s más por intento.
 
 ### Fase 6: Cierre
-- [ ] Ajustes (rutas y calidad), icono, manifiesto y compilación *release* sin consola.
-- [ ] Repetir las mediciones de la sección 1.
+- [x] Ajustes (rutas y calidad), icono, manifiesto y compilación *release* sin consola.
+- [x] Repetir las mediciones de la sección 1.
 
 **Hecho cuando:** `fastube.exe` se abre con doble clic y cumple los objetivos.
+
+**Comprobado el 2026-12-29** con la versión 1.0.0 (11,8 MB): se abre sin consola y cumple todos los objetivos.
+
+| Lista | ms por fotograma en movimiento | RAM |
+| :--- | :--- | :--- |
+| 110 resultados | 11,0 | 37 MB |
+| 5.000 vídeos en el historial | 13,6 | 40 MB |
+| 2.283 novedades de 80 canales | 13,0 | 55 MB |
+
+Para crear el ejecutable, que queda en `target\release\fastube.exe` y se puede copiar a cualquier carpeta:
+
+```powershell
+cargo build --release
+```
 
 ### Pruebas
 * Unitarias: lectura de respuestas del extractor (incluidas incompletas o dañadas), fechas relativas, validación de IDs, mensajes de `mpv`, lectura y escritura de JSON.

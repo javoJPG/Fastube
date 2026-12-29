@@ -9,6 +9,12 @@ pub enum Tool {
 }
 
 impl Tool {
+    pub const ALL: [Self; 3] = [Self::Mpv, Self::YtDlp, Self::Node];
+
+    pub fn name(self) -> &'static str {
+        self.exe().trim_end_matches(".exe")
+    }
+
     pub fn exe(self) -> &'static str {
         match self {
             Self::Node => "node.exe",
@@ -17,7 +23,7 @@ impl Tool {
         }
     }
 
-    fn install_command(self) -> &'static str {
+    pub fn install_command(self) -> &'static str {
         match self {
             Self::Node => "winget install --id OpenJS.NodeJS.LTS -e",
             Self::Mpv => "winget install --id mpv-player.mpv -e",
@@ -45,8 +51,8 @@ impl fmt::Display for Error {
         match self {
             Self::MissingTool(tool) => write!(
                 f,
-                "Falta {}. Instálalo con:\n{}\ny vuelve a abrir Fastube.",
-                tool.exe().trim_end_matches(".exe"),
+                "Falta {}. Instálalo con:\n{}\ny vuelve a abrir Fastube. Si ya lo tienes, indica dónde está en Ajustes.",
+                tool.name(),
                 tool.install_command()
             ),
             Self::OldNode => write!(f, "Fastube necesita Node 22 o superior. Actualízalo."),

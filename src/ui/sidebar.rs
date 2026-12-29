@@ -33,6 +33,7 @@ pub fn sidebar<'a>(
         screen(Screen::News),
         screen(Screen::Favorites),
         screen(Screen::History),
+        screen(Screen::Settings),
     ]
     .spacing(4);
     if !subscriptions.is_empty() {
