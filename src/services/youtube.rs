@@ -407,16 +407,17 @@ mod tests {
             command.args(["-e", script]);
             command
         };
-        let wait = Duration::from_secs(2);
+        let fails = node("throw new Error('roto')");
+        let end = run(fails, b"{}", TIMEOUT, |_| {}).aTIMEOUT;
+        assert!(matches!(end, Err(Error::Extractor(e)) if e.contains("roto")));
+
+        // Node ya ha arrancado una vez: la primera puede tardar varios segundos.
+        let wait = Duration::from_secs(5);
         let mut lines = Vec::new();
         let hangs =
             node("console.log('uno'); console.error('x'.repeat(1e6)); setInterval(()=>{}, 1e3)");
         let end = run(hangs, b"{}", wait, |line| lines.push(line)).await;
         assert_eq!((end, lines), (Err(Error::Timeout), vec![b"uno".to_vec()]));
-
-        let fails = node("throw new Error('roto')");
-        let end = run(fails, b"{}", wait, |_| {}).await;
-        assert!(matches!(end, Err(Error::Extractor(e)) if e.contains("roto")));
     }
 
     #[test]
